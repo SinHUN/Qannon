@@ -1,0 +1,5 @@
+services:
+  qannon:
+    restart: on-failure
+    environment:
+      QANNON_CONTROL_TOKEN: ${QANNON_CONTROL_TOKEN:?Set a Qannon control token}

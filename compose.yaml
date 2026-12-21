@@ -1,0 +1,23 @@
+services:
+  qannon:
+    image: ${QANNON_IMAGE:-qannon:0.1.0}
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      QANNON_ALLOWED_HOST: ${QANNON_ALLOWED_HOST:-}
+      QANNON_NETWORK_ENABLED: "${QANNON_NETWORK_ENABLED:-true}"
+    volumes:
+      - qannon-state:/var/lib/qannon
+    ports:
+      - target: 8080
+        published: "${QANNON_PORT:-8080}"
+        host_ip: "${QANNON_BIND_IP:-127.0.0.1}"
+        protocol: tcp
+
+volumes:
+  qannon-state:
