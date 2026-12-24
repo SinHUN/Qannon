@@ -40,9 +40,6 @@ func (s *Sampler) admitRPC(ctx context.Context) *failure {
 		return &failure{status: "budget_wait"}
 	}
 	s.recentRPC = append(s.recentRPC, now)
-	if s.monitorCancel != nil {
-		s.monitorRequests++
-	}
 	return nil
 }
 
@@ -50,7 +47,7 @@ func (s *Sampler) pauseRPC(delay time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.throttleFailures = min(s.throttleFailures+1, 3)
-	backoff := max(time.Minute, 45*time.Second<<(s.throttleFailures-1))
+	backoff := time.Minute << (s.throttleFailures - 1)
 	until := s.now().Add(max(backoff, delay))
 	if until.After(s.retryUntil) {
 		s.retryUntil = until

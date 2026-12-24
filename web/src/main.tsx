@@ -46,10 +46,10 @@ function App() {
   const [networkError, setNetworkError] = useState<string | null>(null);
   const busy = networkBusy || (refreshing && !data);
   const observing = !failed && network?.observing === true;
-  const refreshDisabled = busy || observing;
+  const refreshDisabled = busy;
   const monitoringDisabled = busy || failed || (observing && !network.monitoring);
 
-  async function sendNetworkAction(path: "refresh" | "monitoring/start" | "monitoring/stop", errorMessage: string) {
+  async function sendNetworkAction(path: "monitoring/start" | "monitoring/stop", errorMessage: string) {
     setNetworkBusy(true);
     setNetworkError(null);
     try {
@@ -58,13 +58,7 @@ function App() {
         mode: "same-origin",
         signal: AbortSignal.timeout(3500),
       });
-      if (response.status === 429) {
-        const seconds = Number(response.headers.get("Retry-After"));
-        const body = await response.json().catch(() => null);
-        const reason = body?.reason === "rpc_cooldown" ? "RPC provider cooldown" :
-          body?.reason === "local_budget" ? "Qannon request budget exhausted" : "Refresh temporarily unavailable";
-        setNetworkError(seconds > 0 ? `${reason} · Try again in ${formatUptime(seconds)}` : reason);
-      } else if (response.status === 409 && path === "monitoring/start") {
+      if (response.status === 409 && path === "monitoring/start") {
         setNetworkError("The TestNet observation blocked monitoring from starting");
       } else if (response.status !== 202) {
         setNetworkError(errorMessage);
@@ -79,11 +73,7 @@ function App() {
 
   function refresh() {
     if (refreshDisabled) return;
-    if (showNetwork && !failed) {
-      void sendNetworkAction("refresh", "Could not start a network observation");
-    } else {
-      setRevision((value) => value + 1);
-    }
+    setRevision((value) => value + 1);
   }
 
   function toggleMonitoring() {

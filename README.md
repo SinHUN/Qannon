@@ -4,7 +4,7 @@ Qannon is an independent, Docker-based browser app for exploring QANplatform nod
 
 ## What you can do today
 
-- **Check the TestNet.** See the latest observed block, measured block timing, and how the public RPC responds. Qannon runs a brief check at startup. You can refresh it on demand or start continuous monitoring.
+- **Check the TestNet.** Qannon checks the public RPC responder at startup. Start monitoring to track responding nodes and their response times. Qannon checks the latest block at most once every ten minutes during monitoring.
 - **See Qannon's resource use.** Check uptime, CPU, and memory use, along with container resource limits where available.
 
 ![Qannon Overview showing QAN TestNet block and RPC measurements, local resource use, and observed RPC nodes](docs/images/qannon_readme_image_1.jpg)

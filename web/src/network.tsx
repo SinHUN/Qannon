@@ -11,20 +11,30 @@ const dataIssues = {
   budget_wait: "Waiting for RPC request budget",
   invalid_response: "Invalid RPC response",
   wrong_chain: "Unexpected Chain ID",
-  head_regressed: "RPC reported an older head",
+  head_regressed: "RPC repeatedly returned older blocks",
   missing_block: "Requested block unavailable",
   invalid_block: "Invalid block data",
   head_inconsistent: "Conflicting block data",
-  incomparable_blocks: "No interval within 60 s",
 };
 
 type MonitoringSchedule = { remainingMs: number; totalMs: number };
+
+type RPCReading = {
+  httpStatus?: number;
+  responseTimeMs?: number;
+  issue?: keyof typeof dataIssues;
+  timing?: { phase: string; elapsedMs: number };
+};
 
 export type NetworkSnapshot = {
   enabled: boolean;
   name: string;
   chainId?: number;
-  rpc?: { httpStatus?: number; responseTimeMs?: number; issue?: keyof typeof dataIssues };
+  rpc?: RPCReading;
+  chainRpc?: RPCReading;
+  nodeRpc?: RPCReading;
+  nodeCheckedAt?: string;
+  nodeLabel?: string;
   knownNodes?: { label: string; firstSeen: string; lastSeen: string }[];
   nodeHistoryError?: boolean;
   dataStatus: keyof typeof dataIssues | "valid";
@@ -32,13 +42,15 @@ export type NetworkSnapshot = {
   observing: boolean;
   monitoring: boolean;
   monitoringSchedule?: MonitoringSchedule;
-  observationElapsed: number;
   block?: { height: string; explorer: string };
   blockAgeSeconds?: number;
   blockStale: boolean;
+  headIssue?: keyof typeof dataIssues;
+  repeatedHeadRegression?: boolean;
+  sampleAgeSeconds?: number;
   averageBlockSeconds?: number;
+  averageSampledAt?: string;
   blockTimeIntervals?: number;
-  blockTimeIssue?: keyof typeof dataIssues;
   blockTimeStale?: boolean;
   lastSuccessfulAt?: string;
 };
@@ -50,6 +62,16 @@ const clock = new Intl.DateTimeFormat("en", {
   hourCycle: "h23",
 });
 
+const phases: Record<string, string> = {
+  connection: "connecting", dns: "DNS lookup", tcp: "TCP connection", tls: "TLS handshake",
+  request: "sending request", first_byte: "waiting for response", headers: "reading headers", body: "reading body",
+};
+
+function timeoutMessage(rpc: RPCReading) {
+  const phase = rpc.timing && phases[rpc.timing.phase];
+  return phase ? `Timed out · ${phase}` : "Timed out";
+}
+
 export function NetworkOverview({ data, failed, actionError, monitoringDisabled, onToggleMonitoring }: {
   data: NetworkSnapshot;
   failed: boolean;
@@ -60,14 +82,28 @@ export function NetworkOverview({ data, failed, actionError, monitoringDisabled,
   const { rpc, dataStatus } = data;
   const transportIssue = dataStatus === "unavailable" || dataStatus === "timeout" || dataStatus === "rate_limited" ||
     dataStatus === "limit_exceeded" || dataStatus === "rpc_error";
-  const rpcIssue = rpc?.httpStatus === 429 ? "RPC provider rate limit (HTTP 429)" :
+  const rpcIssue = rpc?.issue === "timeout" ? timeoutMessage(rpc) :
+    rpc?.httpStatus === 429 ? "RPC provider rate limit (HTTP 429)" :
     rpc?.httpStatus && rpc.httpStatus !== 200 ? `HTTP ${rpc.httpStatus}` :
-    rpc?.issue === "timeout" ? "Timed out" :
     rpc?.issue === "unavailable" && !rpc.httpStatus ? "Unreachable" :
     rpc?.issue ? dataIssues[rpc.issue] :
-    rpc?.responseTimeMs === undefined && transportIssue ? (dataStatus === "timeout" ? "Timed out" : "Unreachable") : undefined;
-  const notice = actionError ?? (!failed && !data.observing && dataStatus !== "valid" && !(transportIssue && rpcIssue)
-    ? dataIssues[dataStatus] : undefined);
+    rpc && rpc.responseTimeMs === undefined && transportIssue ? (dataStatus === "timeout" ? "Timed out" : "Unreachable") : undefined;
+  const sampleIssue = data.headIssue ?? (dataStatus === "valid" || dataStatus === "pending" ? undefined : dataStatus);
+  const shownInResponseTime = rpcIssue && (sampleIssue === rpc?.issue || (transportIssue && sampleIssue === dataStatus));
+  let notice = actionError;
+  if (!notice && !failed && !data.observing) {
+    if (sampleIssue === "head_regressed") {
+      if (!data.block) notice = dataIssues.invalid_block;
+      else if (data.repeatedHeadRegression) notice = dataIssues.head_regressed;
+    } else if (sampleIssue && !shownInResponseTime) {
+      notice = !data.chainId && !rpc && sampleIssue === "timeout" ? "Chain ID check timed out" : dataIssues[sampleIssue];
+      if (!data.chainId && data.chainRpc?.issue === "timeout" && data.chainRpc.timing) {
+        notice = `Chain ID check · ${timeoutMessage(data.chainRpc)}`;
+      }
+    } else if (!sampleIssue && data.blockStale) {
+      notice = "Block height unchanged across multiple samples";
+    }
+  }
 
   return (
     <section className="network-overview" aria-labelledby="network-overview">
@@ -85,14 +121,22 @@ export function NetworkOverview({ data, failed, actionError, monitoringDisabled,
       </header>
       {data.observing && !failed && (
         <div className="network-progress">
-          <div><span>Observing TestNet</span><span className="mono">{data.observationElapsed} / 60 s</span></div>
-          <progress aria-label="Network observation" value={data.observationElapsed} max={60} />
+          <div><span>{data.chainId ? "Checking latest block" : "Checking chain ID"}</span></div>
+          <progress aria-label="Network observation" />
         </div>
       )}
       {data.monitoring && !data.observing && !failed && <MonitoringProgress schedule={data.monitoringSchedule} />}
+      {!data.nodeRpc && data.dataStatus === "pending" && !data.observing && !data.monitoring && !failed && (
+        <p className="network-notice" role="status">Checking RPC node</p>
+      )}
       <div className="network-summary">
-        <NetworkReading data={data} localFailure={failed} rpcIssue={rpcIssue} />
-        {notice && <p className="network-notice" role="status">{notice}{!actionError && data.lastSuccessfulAt && " · Last valid sample"}</p>}
+        {data.nodeRpc && <NodeReading data={data} rpc={data.nodeRpc} />}
+        {(data.block || data.rpc) && <NetworkReading data={data} localFailure={failed} rpcIssue={rpcIssue} />}
+        {notice && (
+          <p className={data.blockStale && !actionError ? "network-notice network-warning" : "network-notice"} role="status">
+            {notice}{!actionError && sampleIssue && data.lastSuccessfulAt && " · Last valid sample"}
+          </p>
+        )}
       </div>
       {data.nodeHistoryError && <p className="network-notice" role="status">RPC node history could not be saved.</p>}
       {!!data.knownNodes?.length && (
@@ -113,6 +157,29 @@ export function NetworkOverview({ data, failed, actionError, monitoringDisabled,
         </table>
       )}
     </section>
+  );
+}
+
+function NodeReading({ data, rpc }: { data: NetworkSnapshot; rpc: RPCReading }) {
+  const issue = rpc.issue === "timeout" ? timeoutMessage(rpc) :
+    rpc.httpStatus && rpc.httpStatus !== 200 ? `HTTP ${rpc.httpStatus}` :
+    rpc.issue ? dataIssues[rpc.issue] : undefined;
+  return (
+    <dl className="network-metrics node-reading">
+      {data.nodeLabel && <div><dt>Responding node</dt><dd>{data.nodeLabel}</dd></div>}
+      <div>
+        <dt>Node RPC response time</dt>
+        <dd className={issue ? "rpc-issue" : undefined}>
+          {issue ?? (rpc.responseTimeMs === undefined ? "—" : `${rpc.responseTimeMs} ms`)}
+        </dd>
+      </div>
+      {data.nodeCheckedAt && (
+        <div className="network-sample">
+          <dt>Last node check</dt>
+          <dd><time dateTime={data.nodeCheckedAt}>{clock.format(new Date(data.nodeCheckedAt))} UTC</time></dd>
+        </div>
+      )}
+    </dl>
   );
 }
 
@@ -154,10 +221,9 @@ function NetworkReading({ data, localFailure, rpcIssue }: {
 }) {
   const { rpc, block, blockAgeSeconds, averageBlockSeconds, lastSuccessfulAt, dataStatus } = data;
   const responseTime = rpc?.responseTimeMs;
-  const blockTimeIssue = data.blockTimeIssue ? dataIssues[data.blockTimeIssue] : "Insufficient samples";
   const progress = data.progress === "recovered" ? "New head confirmed" :
     data.progress === "advanced" ? "Head advanced" :
-    data.progress === "unchanged" ? "Head unchanged" : undefined;
+    data.progress === "unchanged" && !data.blockStale ? "Head unchanged" : undefined;
 
   return (
     <div className="network-reading">
@@ -165,11 +231,10 @@ function NetworkReading({ data, localFailure, rpcIssue }: {
         <dt>
           Latest observed block
           {blockAgeSeconds !== undefined && (
-            <span className="network-age" title={data.monitoring ? undefined : "Age at the last successful sample"}>
-              {" "}(Age: {formatUptime(blockAgeSeconds)})
+            <span className="network-age">
+              {" "}(Age at last sample: {formatUptime(blockAgeSeconds)})
             </span>
           )}
-          {data.blockStale && <span className="network-stale"> Stale</span>}
         </dt>
         <dd className="network-height">{block ? BigInt(block.height).toLocaleString("en") : "—"}</dd>
         {block && (
@@ -180,26 +245,34 @@ function NetworkReading({ data, localFailure, rpcIssue }: {
         )}
       </dl>
       <dl className="network-metrics">
+        {averageBlockSeconds !== undefined && (
+          <div>
+            <dt>Average block time</dt>
+            <dd>{averageBlockSeconds.toFixed(1)} s</dd>
+            {(data.blockTimeStale || data.blockTimeIntervals === 1) && (
+              <dd className="network-interval-note">
+                {data.blockTimeStale ? "Last measured" : "1 interval"}
+                {data.blockTimeStale && data.averageSampledAt && (
+                  <> · <time dateTime={data.averageSampledAt}>{clock.format(new Date(data.averageSampledAt))} UTC</time></>
+                )}
+              </dd>
+            )}
+          </div>
+        )}
         <div>
-          <dt>Average block time</dt>
-          <dd>{averageBlockSeconds === undefined
-            ? data.observing || !data.lastSuccessfulAt ? "—" : blockTimeIssue
-            : `${averageBlockSeconds.toFixed(1)} s`}</dd>
-          {(data.blockTimeStale || data.blockTimeIntervals === 1) && (
-            <dd className="network-interval-note">
-              {data.blockTimeStale ? "Last measured" : "1 interval"}
-            </dd>
-          )}
-        </div>
-        <div>
-          <dt>RPC response time</dt>
+          <dt>Block RPC response time</dt>
           <dd className={rpcIssue ? "rpc-issue" : undefined}>
             {rpcIssue ?? (responseTime === undefined ? "—" : `${responseTime} ms`)}
           </dd>
         </div>
         <div className="network-sample">
-          <dt>Last successful network sample</dt>
-          <dd>{lastSuccessfulAt ? <time dateTime={lastSuccessfulAt}>{clock.format(new Date(lastSuccessfulAt))} UTC</time> : "—"}</dd>
+          <dt>Last successful block check</dt>
+          <dd>
+            {lastSuccessfulAt ? <time dateTime={lastSuccessfulAt}>{clock.format(new Date(lastSuccessfulAt))} UTC</time> : "—"}
+            {lastSuccessfulAt && data.sampleAgeSeconds !== undefined && (
+              <span className="network-sample-age"> · {formatUptime(data.sampleAgeSeconds)} ago</span>
+            )}
+          </dd>
         </div>
       </dl>
     </div>

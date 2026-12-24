@@ -2,6 +2,8 @@ package network
 
 import (
 	"context"
+	"log"
+	"slices"
 	"time"
 )
 
@@ -22,8 +24,13 @@ func (s *Sampler) SetMonitoring(enabled bool) bool {
 	s.monitoring = enabled
 	if enabled {
 		s.monitorWaitFrom = s.now()
+		if s.nextBlockAt.IsZero() {
+			s.nextBlockAt = s.monitorWaitFrom.Add(blockInterval)
+		}
+	} else {
+		s.blockSlot = time.Time{}
 	}
-	if !enabled && s.monitorCancel != nil && !next.Observing {
+	if !enabled && s.monitorCancel != nil {
 		s.monitorCancel()
 		s.monitorCancel = nil
 	}
@@ -45,52 +52,126 @@ func (s *Sampler) monitorDelayLocked(now time.Time) (time.Duration, bool) {
 	if !s.monitoring || next.Observing {
 		return 0, false
 	}
-	needed := 1
-	if next.ChainID == 0 {
-		needed++
+	due := s.nextMonitorAt
+	if !s.blockSlot.IsZero() && now.Before(due) {
+		due = s.blockSlot
 	}
-	return max(0, s.nextMonitorAt.Sub(now), s.rpcWaitLocked(now, needed)), true
+	return max(0, due.Sub(now), s.rpcWaitLocked(now, 1)), true
 }
 
+// Use a single slot between two node checks for either chain verification or a block.
 func (s *Sampler) monitorOnce(parent context.Context) {
 	s.mu.Lock()
-	if delay, enabled := s.monitorDelayLocked(s.now()); !enabled || delay > 0 || parent.Err() != nil {
+	now := s.now()
+	if delay, enabled := s.monitorDelayLocked(now); !enabled || delay > 0 || parent.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
-	next := *s.latest.Load()
+	if s.blockSlot.IsZero() || !now.Before(s.nextMonitorAt) {
+		s.mu.Unlock()
+		s.sampleNode(parent, false)
+		return
+	}
+	s.blockSlot = time.Time{}
+	if s.rpcWaitLocked(now, 2) > 0 || s.nextMonitorAt.Sub(now) < chainAndBlockTimeout {
+		s.mu.Unlock()
+		return
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	s.monitorCancel = cancel
-	s.monitorRequests = 0
+	next := *s.latest.Load()
+	next.Observing = true
+	next.observationStart = now
+	s.latest.Store(&next)
+	s.mu.Unlock()
+	s.sampleBlock(ctx, true)
+}
+
+// Startup and continuous monitoring use one responder request each.
+func (s *Sampler) sampleNode(parent context.Context, startup bool) {
+	s.mu.Lock()
+	if !startup {
+		if delay, enabled := s.monitorDelayLocked(s.now()); !enabled || delay > 0 {
+			s.mu.Unlock()
+			return
+		}
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	s.monitorCancel = cancel
 	s.mu.Unlock()
 
-	previous := next.Block
-	previousAt := next.LastSuccessfulAt
+	var version string
+	reading := &RPCReading{}
+	failed := s.call(ctx, reading, monitorTimeout, "web3_clientVersion", []any{}, &version)
+	completed := s.now()
+	now := completed.UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.monitorCancel = nil
+	if ctx.Err() != nil {
+		return
+	}
+	// A block request may have been queued while the node was responding.
+	next := *s.latest.Load()
+	next.NodeRPC = reading
+	next.NodeCheckedAt = &now
+	next.NodeLabel = ""
+	if failed != nil {
+		reading.Issue = failed.status
+	} else {
+		s.resetBackoffLocked(completed)
+		if match := responderPattern.FindStringSubmatch(version); match != nil {
+			next.NodeLabel = match[1]
+			if err := s.history.remember(next.NodeLabel, now); err != nil {
+				log.Printf("RPC node history: %v", err)
+				next.NodeHistoryError = true
+			} else {
+				next.NodeHistoryError = false
+			}
+			next.KnownNodes = slices.Clone(s.history.nodes)
+		}
+	}
+	s.monitorWaitFrom = completed
+	s.nextMonitorAt = completed.Add(s.monitorInterval)
+	s.blockSlot = time.Time{}
+	slot := completed.Add(s.monitorInterval / 2)
+	if s.monitoring && failed == nil && !next.Observing && !slot.Before(s.nextBlockAt) && s.rpcWaitLocked(completed, 2) == 0 {
+		s.blockSlot = slot
+	}
+	s.latest.Store(&next)
+}
+
+func (s *Sampler) sampleBlock(ctx context.Context, automatic bool) {
+	next := *s.latest.Load()
+	previous, previousAt := next.Block, next.LastSuccessfulAt
 	candidate := next.lowerHead
 	next.lowerHead = nil
-	next.RPC = &RPCReading{}
+	needsChain := next.ChainID == 0
 	failed := s.verifyChain(ctx, &next)
+	chainOnly := automatic && needsChain && failed == nil
+	if !automatic && needsChain && failed == nil && !s.waitForRPC(ctx, s.now().Add(s.rpcSpacing)) {
+		failed = &failure{status: "budget_wait"}
+	}
 	var block Block
-	if failed == nil {
-		block, failed = s.sample(ctx, &next, previous)
+	if failed == nil && !chainOnly {
+		block, failed = s.sample(ctx, &next)
 	}
 	completedAt := s.now()
 	now := completedAt.UTC()
 
-	// A lower head is provisional until the next regular sample shows progress on it.
+	// A lower head is provisional until the next block check shows progress on it.
 	if failed != nil && failed.status == "head_regressed" && block.Height > 0 &&
 		previous != nil && block.Timestamp.After(previous.Timestamp) {
 		if candidate != nil && next.LastAttemptAt != nil && now.Sub(*next.LastAttemptAt) <= observationWindow &&
 			block.Height > candidate.Height && block.Timestamp.After(candidate.Timestamp) &&
 			(block.Height-candidate.Height != 1 || block.parentHash == candidate.Hash) {
 			previous, previousAt = candidate, next.LastAttemptAt
-			if block.hasParent(candidate) {
-				s.lastParent = candidate
-			}
 			next.Block = &block
 			next.Progress = "recovered"
 			next.AverageBlockSeconds = nil
+			next.AverageSampledAt = nil
 			next.BlockTimeIntervals = 0
 			next.BlockTimeIssue = ""
 			failed = nil
@@ -101,48 +182,35 @@ func (s *Sampler) monitorOnce(parent context.Context) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.monitorCancel = nil
-	s.monitorWaitFrom = completedAt
-	if ctx.Err() != nil {
-		s.nextMonitorAt = completedAt.Add(s.monitorInterval)
-		return
-	}
-	shared := *s.latest.Load()
-	if shared.Observing {
-		// The queued observation owns this attempt, even if monitoring was stopped meanwhile.
-		shared.ChainID = next.ChainID
-		shared.RPC = next.RPC
-		if failed != nil {
-			shared.DataStatus = failed.status
-			shared.BlockTimeIssue = failed.status
-		} else {
-			shared.Block = next.Block
-			shared.LastSuccessfulAt = &now
-			shared.DataStatus = "valid"
-			shared.Progress = "observed"
+	next.Observing = false
+	s.blockSlot = time.Time{}
+	if automatic {
+		s.monitorCancel = nil
+		if ctx.Err() != nil {
+			previous := *s.latest.Load()
+			previous.Observing = false
+			s.latest.Store(&previous)
+			return
 		}
-		s.publish(shared)
+	}
+	if chainOnly {
+		next.DataStatus = "pending"
+		s.latest.Store(&next)
 		return
 	}
+	s.nextBlockAt = completedAt.Add(blockInterval)
 	next.LastAttemptAt = &now
-	previousFailures := s.monitorFailures
-	s.monitorFailures = 0
+	if next.ChainID != 0 {
+		next.recordHead(previous, failed, now)
+	}
 	if failed != nil {
 		next.DataStatus = failed.status
-		switch failed.status {
-		case "timeout", "unavailable", "rate_limited":
-			s.monitorFailures = min(previousFailures+1, 3)
-		}
 	} else {
 		s.resetBackoffLocked(completedAt)
 		next.DataStatus = "valid"
-		next.LastSuccessfulAt = &now
-		if previous != nil && next.Block.Height > previous.Height {
-			if now.Sub(*previousAt) <= observationWindow {
-				measureBlockTime(&next, *previous, *next.Block, now)
-			}
+		if previous != nil && next.Block.Height > previous.Height && now.Sub(*previousAt) <= observationWindow {
+			measureBlockTime(&next, *previous, *next.Block, now)
 		}
 	}
-	s.nextMonitorAt = completedAt.Add(s.monitorInterval << max(0, s.monitorFailures-1))
-	s.publish(next)
+	s.latest.Store(&next)
 }

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
 	"time"
@@ -17,20 +19,23 @@ const rpcURL = "https://rpc-testnet.qanplatform.com"
 const maxResponseBytes = 1 << 20
 
 const (
-	labelTimeout         = 3 * time.Second
 	chainAndBlockTimeout = 8 * time.Second
-	monitorHeadTimeout   = 12 * time.Second
+	monitorTimeout       = 12 * time.Second
 )
 
 type failure struct {
 	status string
 }
 
-func (s *Sampler) call(ctx context.Context, next *Snapshot, method string, params []any, result any) *failure {
-	if failed := s.admitRPC(ctx); failed != nil {
+func (s *Sampler) call(parent context.Context, reading *RPCReading, timeout time.Duration, method string, params []any, result any) *failure {
+	if failed := s.admitRPC(parent); failed != nil {
 		return failed
 	}
-	*next.RPC = RPCReading{}
+	defer func() {
+		if parent.Err() == nil && (reading.Issue == "timeout" || reading.Issue == "unavailable") {
+			s.pauseRPC(0)
+		}
+	}()
 	s.requestID++
 	payload, err := json.Marshal(struct {
 		Version string `json:"jsonrpc"`
@@ -42,17 +47,18 @@ func (s *Sampler) call(ctx context.Context, next *Snapshot, method string, param
 		return &failure{status: "invalid_response"}
 	}
 
-	blockRequest := method == "eth_getBlockByNumber" || method == "eth_getBlockByHash"
-	timeout := labelTimeout
-	if blockRequest || method == "eth_chainId" {
-		timeout = chainAndBlockTimeout
-	}
-	if method == "eth_getBlockByNumber" && !next.Observing {
-		timeout = monitorHeadTimeout
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	blockRequest := method == "eth_getBlockByNumber"
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	start := time.Now()
+	trace := &rpcTrace{start: start, timing: rpcTiming{Phase: "connection"}}
+	ctx = httptrace.WithClientTrace(ctx, trace.hooks())
+	defer func() {
+		reading.Timing = trace.finish()
+		if reading.Issue == "timeout" {
+			log.Printf("RPC %s timeout during %s after %d ms", method, reading.Timing.Phase, reading.Timing.Elapsed)
+		}
+	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return &failure{status: "unavailable"}
@@ -62,17 +68,19 @@ func (s *Sampler) call(ctx context.Context, next *Snapshot, method string, param
 	resp, err := s.client.Do(req)
 	if err != nil {
 		failed := transportFailure(err)
-		next.RPC.Issue = failed.status
+		reading.Issue = failed.status
 		return failed
 	}
 	defer resp.Body.Close()
-	next.RPC.HTTPStatus = resp.StatusCode
+	reading.HTTPStatus = resp.StatusCode
+	trace.begin("body")
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err == nil && len(data) <= maxResponseBytes {
+		trace.begin("complete")
 		defer func() {
 			milliseconds := time.Since(start).Milliseconds()
-			next.RPC.ResponseTimeMS = &milliseconds
+			reading.ResponseTimeMS = &milliseconds
 		}()
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -80,14 +88,14 @@ func (s *Sampler) call(ctx context.Context, next *Snapshot, method string, param
 		if resp.StatusCode == http.StatusTooManyRequests {
 			status = "rate_limited"
 		}
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			s.pauseRPC(retryAfter(resp.Header.Get("Retry-After"), s.now()))
 		}
 		return &failure{status: status}
 	}
 	if err != nil {
 		failed := transportFailure(err)
-		next.RPC.Issue = failed.status
+		reading.Issue = failed.status
 		return failed
 	}
 	if len(data) > maxResponseBytes {
@@ -126,7 +134,7 @@ func (s *Sampler) call(ctx context.Context, next *Snapshot, method string, param
 		if status != "rpc_error" {
 			s.pauseRPC(retryAfter(resp.Header.Get("Retry-After"), s.now()))
 		}
-		next.RPC.Issue = status
+		reading.Issue = status
 		return &failure{status: status}
 	}
 	if bytes.Equal(envelope.Result, []byte("null")) {

@@ -25,12 +25,13 @@ test("two tabs share observation progress, results and monitoring state", async 
       explorer: "https://testnet.qanscan.com/block/4480800",
     },
     blockAgeSeconds: 5,
+    sampleAgeSeconds: 12,
     blockStale: false,
     averageBlockSeconds: 6,
     lastSuccessfulAt: sampledAt,
   };
   const runtime = await (await page.request.get("/api/v1/runtime")).json();
-  let reading: object = { ...snapshot, observing: true, observationElapsed: 35 };
+  let reading: object = { ...snapshot, observing: true };
   let monitoring = false;
   const commands: string[] = [];
   await context.route("**/api/v1/overview", (route) => route.fulfill({
@@ -52,14 +53,15 @@ test("two tabs share observation progress, results and monitoring state", async 
     await expect(section.getByText("QAN TestNet")).toBeVisible();
     await expect(section.getByText("Chain ID 1121")).toBeVisible();
     await expect(section.getByText("4,480,800")).toBeVisible();
-    await expect(section.getByText("Latest observed block (Age: 5s)")).toBeVisible();
+    await expect(section.getByText("Latest observed block (Age at last sample: 5s)")).toBeVisible();
+    await expect(section.locator(".network-sample dd")).toContainText("16:52:07 UTC · 12s ago");
     await expect(section.getByText("6.0 s", { exact: true })).toBeVisible();
     await expect(section.getByText("141 ms", { exact: true })).toBeVisible();
     await expect(section.getByText("RPC availability", { exact: true })).toHaveCount(0);
     await expect(section.getByText("node-1-0", { exact: true })).toBeVisible();
     await expect(section.getByText("Head advanced")).toBeVisible();
-    await expect(section.getByRole("progressbar", { name: "Network observation" })).toHaveAttribute("value", "35");
-    await expect(tab.getByRole("button", { name: "Refresh" })).toHaveAttribute("disabled", "");
+    await expect(section.getByRole("progressbar", { name: "Network observation" })).not.toHaveAttribute("value");
+    await expect(tab.getByRole("button", { name: "Check block" })).toHaveCount(0);
     await expect(section.getByRole("button", { name: "Start monitoring" })).toHaveAttribute("disabled", "");
     await expect(section.getByRole("link", { name: "View on QANscan" })).toHaveAttribute("href", snapshot.block.explorer);
   }
@@ -80,11 +82,11 @@ test("two tabs share observation progress, results and monitoring state", async 
     await expect(history.getByRole("columnheader", { name: "Last Seen" })).toBeVisible();
     await expect(history.getByRole("rowheader", { name: "node-1-0" })).toBeVisible();
     await expect(history.getByRole("rowheader", { name: "node-6-0" })).toBeVisible();
-    await expect(section.getByText("Stale", { exact: true })).toBeVisible();
+    await expect(section.getByText("Stale", { exact: true })).toHaveCount(0);
     await expect(section.locator(".network-sample time")).toHaveAttribute("datetime", sampledAt);
     await expect(section.getByText("Head advanced")).toHaveCount(0);
     await expect(section.getByRole("progressbar")).toHaveCount(0);
-    await expect(tab.getByRole("button", { name: "Refresh" })).toBeEnabled();
+    await expect(tab.getByRole("button", { name: "Check block" })).toHaveCount(0);
   }
   expect(await second.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
   await page.getByRole("button", { name: "Start monitoring" }).click();
@@ -92,18 +94,63 @@ test("two tabs share observation progress, results and monitoring state", async 
   await expect(second.getByRole("button", { name: "Stop monitoring" })).toBeVisible({ timeout: 8000 });
   reading = {
     ...reading, dataStatus: "valid", progress: "recovered", blockTimeStale: true,
-    observing: true, observationElapsed: 4,
+    observing: true, averageSampledAt: sampledAt,
   };
   await second.reload();
   await expect(second.getByRole("progressbar")).toBeVisible();
   await expect(second.getByText("New head confirmed")).toBeVisible();
-  await expect(second.getByText("Last measured", { exact: true })).toBeVisible();
+  await expect(second.locator(".network-interval-note")).toContainText("Last measured · Dec 20, 2026, 16:52:07 UTC");
   await expect(second.getByRole("button", { name: "Stop monitoring" })).toBeEnabled();
   await second.getByRole("button", { name: "Stop monitoring" }).click();
   await expect(second.getByRole("button", { name: "Start monitoring" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Start monitoring" })).toBeVisible({ timeout: 8000 });
   expect(commands).toEqual(["start", "stop"]);
   expect(externalRequests).toEqual([]);
+});
+
+test("separates block age from sample freshness and warns only on failed or repeated reads", async ({ page }) => {
+  const runtime = await (await page.request.get("/api/v1/runtime")).json();
+  const sample = {
+    enabled: true, name: "QAN TestNet", observing: false, monitoring: true, progress: "advanced",
+    dataStatus: "valid", blockStale: false, blockAgeSeconds: 65, sampleAgeSeconds: 40,
+    lastSuccessfulAt: "2026-12-20T16:52:07Z",
+    block: { height: "100", explorer: "https://testnet.qanscan.com/block/100" },
+  };
+  let reading: object = sample;
+  await page.route("**/api/v1/overview", (route) => route.fulfill({ json: { runtime, network: reading } }));
+  const section = page.getByRole("region", { name: "Network Overview" });
+  const notice = section.getByRole("status");
+  await page.goto("/");
+  await expect(section.getByText("Latest observed block (Age at last sample: 1m 5s)")).toBeVisible();
+  await expect(section.locator(".network-sample dd")).toContainText("16:52:07 UTC · 40s ago");
+  await expect(section.getByText("Average block time", { exact: true })).toHaveCount(0);
+  await expect(section.getByText("Insufficient samples", { exact: true })).toHaveCount(0);
+  await expect(notice).toHaveCount(0);
+  reading = { ...sample, dataStatus: "head_regressed", headIssue: "head_regressed", blockStale: true };
+  await page.reload();
+  await expect(section.getByText("100", { exact: true })).toBeVisible();
+  await expect(notice).toHaveCount(0);
+  reading = { ...reading, repeatedHeadRegression: true };
+  await page.reload();
+  await expect(notice).toHaveText("RPC repeatedly returned older blocks · Last valid sample");
+  reading = { ...sample, progress: "unchanged", blockStale: true };
+  await page.reload();
+  await expect(notice).toHaveText("Block height unchanged across multiple samples");
+  reading = { ...sample, monitoring: false, blockStale: true, blockAgeSeconds: 2, sampleAgeSeconds: 65,
+    headIssue: "timeout", rpc: { httpStatus: 200, responseTimeMs: 120 } };
+  await page.reload();
+  await expect(section.getByText("Latest observed block (Age at last sample: 2s)")).toBeVisible();
+  await expect(section.locator(".network-sample dd")).toContainText("16:52:07 UTC · 1m 5s ago");
+  await expect(notice).toHaveText("RPC timeout · Last valid sample");
+  reading = {
+    ...sample, monitoring: false, dataStatus: "timeout", headIssue: "timeout", blockStale: true,
+    blockAgeSeconds: 0, sampleAgeSeconds: 19, rpc: { issue: "timeout" },
+  };
+  await page.reload();
+  await expect(section.getByText("Latest observed block (Age at last sample: 0s)")).toBeVisible();
+  await expect(section.getByText("Timed out", { exact: true })).toBeVisible();
+  await expect(section.locator(".network-sample dd")).toContainText("16:52:07 UTC · 19s ago");
+  await expect(notice).toHaveCount(0);
 });
 
 test("counts down to the scheduled sample and follows changes to the schedule", async ({ page }) => {
@@ -146,7 +193,7 @@ test("counts down to the scheduled sample and follows changes to the schedule", 
   await expect(section.getByRole("progressbar")).toHaveCount(0);
 });
 
-test("only Refresh starts another observation and both times remain in UTC", async ({ page }) => {
+test("Refresh reads local snapshots and both times remain in UTC", async ({ page }) => {
   let timestamp = "2026-12-20T16:52:07Z";
   let observations = 0;
   let overviewReads = 0;
@@ -164,8 +211,8 @@ test("only Refresh starts another observation and both times remain in UTC", asy
       runtime: { ...runtime, sampledAt: timestamp },
       network: {
         enabled: true, name: "QAN TestNet", chainId: 1121, dataStatus: "valid",
-        progress: "observed", observing: observations > 0, monitoring: false,
-        observationElapsed: 0, blockStale: false, lastSuccessfulAt: timestamp,
+        progress: "observed", observing: false, monitoring: false,
+        blockStale: false, lastSuccessfulAt: timestamp, block: { height: "100", explorer: "https://testnet.qanscan.com/block/100" },
       },
     } });
   });
@@ -190,8 +237,8 @@ test("only Refresh starts another observation and both times remain in UTC", asy
   await page.getByRole("button", { name: "Refresh" }).click();
   await expect(runtimeClock).toHaveText("16:52:12 UTC");
   await expect(networkClock).toContainText("16:52:12 UTC");
-  await expect(page.getByRole("progressbar", { name: "Network observation" })).toBeVisible();
-  expect(observations).toBe(1);
+  await expect(page.getByRole("button", { name: "Check block" })).toHaveCount(0);
+  expect(observations).toBe(0);
 });
 
 test("shows RPC failures in the latency field and hides an unverified chain ID", async ({ page }) => {
@@ -205,7 +252,11 @@ test("shows RPC failures in the latency field and hides an unverified chain ID",
     },
   } }));
   const section = page.getByRole("region", { name: "Network Overview" });
-  const responseTime = section.getByText("RPC response time", { exact: true }).locator("..").locator("dd");
+  const responseTime = section.getByText("Block RPC response time", { exact: true }).locator("..").locator("dd");
+  reading = { dataStatus: "timeout" };
+  await page.goto("/");
+  await expect(responseTime).toHaveCount(0);
+  await expect(section.getByRole("status")).toHaveText("Chain ID check timed out");
   for (const [result, label] of [
     [{ dataStatus: "unavailable", rpc: {} }, "Unreachable"],
     [{ dataStatus: "timeout", rpc: {} }, "Timed out"],
@@ -217,27 +268,26 @@ test("shows RPC failures in the latency field and hides an unverified chain ID",
     reading = result;
     await page.goto("/");
     await expect(responseTime).toHaveText(label);
+    await expect(section.getByRole("status")).toHaveCount(0);
     await expect(section.getByText(/Chain ID/)).toHaveCount(0);
     await expect(section.getByText("RPC availability", { exact: true })).toHaveCount(0);
   }
 });
 
-test("distinguishes the local budget from the provider cooldown on refresh", async ({ page }) => {
+test("shows the responding node and its timing independently of block checks", async ({ page }) => {
   const runtime = await (await page.request.get("/api/v1/runtime")).json();
+  let reading: object = { nodeLabel: "node-2-0", nodeRpc: { httpStatus: 200, responseTimeMs: 42 } };
   await page.route("**/api/v1/overview", (route) => route.fulfill({ json: {
     runtime,
-    network: { enabled: true, name: "QAN TestNet", dataStatus: "valid", observing: false, monitoring: false },
+    network: { enabled: true, name: "QAN TestNet", monitoring: true, dataStatus: "pending", ...reading },
   } }));
-  let reason = "local_budget";
-  await page.route("**/api/v1/network/refresh", (route) => route.fulfill({
-    status: 429, headers: { "Retry-After": "30" }, json: { reason },
-  }));
   await page.goto("/");
-  const refresh = page.getByRole("button", { name: "Refresh" });
-  const notice = page.getByRole("region", { name: "Network Overview" }).getByRole("status");
-  await refresh.click();
-  await expect(notice).toHaveText("Qannon request budget exhausted · Try again in 30s");
-  reason = "rpc_cooldown";
-  await refresh.click();
-  await expect(notice).toHaveText("RPC provider cooldown · Try again in 30s");
+  const section = page.getByRole("region", { name: "Network Overview" });
+  await expect(section.getByText("node-2-0", { exact: true })).toBeVisible();
+  await expect(section.getByText("42 ms", { exact: true })).toBeVisible();
+  await expect(section.getByText("Latest observed block")).toHaveCount(0);
+  reading = { nodeRpc: { issue: "timeout", timing: { phase: "first_byte", elapsedMs: 12000 } } };
+  await page.reload();
+  await expect(section.getByText("Timed out · waiting for response")).toBeVisible();
+  await expect(section.getByText("node-2-0", { exact: true })).toHaveCount(0);
 });

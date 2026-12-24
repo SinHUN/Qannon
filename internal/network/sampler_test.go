@@ -78,8 +78,6 @@ func scripted(t *testing.T, replies ...reply) (*Sampler, *atomic.Int32) {
 	client := server.Client()
 	client.Timeout = 100 * time.Millisecond
 	s := newSampler(true, server.URL, client)
-	s.duration = 240 * time.Millisecond
-	s.secondDelay = 120 * time.Millisecond
 	s.rpcSpacing = 0
 	s.rpcWindow = 90 * time.Millisecond
 	return s, &count
@@ -102,13 +100,6 @@ func header(height, hash, parent uint64, stamp time.Time) reply {
 			"parentHash": fmt.Sprintf("0x%064x", parent), "timestamp": fmt.Sprintf("0x%x", stamp.Unix()),
 		},
 	}
-}
-
-func parentHeader(height, hash, parent uint64, stamp time.Time) reply {
-	block := header(height, hash, parent, stamp)
-	block.method = "eth_getBlockByHash"
-	block.params = fmt.Sprintf(`["0x%064x",false]`, hash)
-	return block
 }
 
 func runSampler(t *testing.T, s *Sampler) {
@@ -136,21 +127,18 @@ func TestObservationStartsOnceAndRefreshesOnlyOnRequest(t *testing.T) {
 	base := time.Now().Add(-45 * time.Second).Truncate(time.Second)
 	initial := header(100, 100, 99, base)
 	initial.delay = 45 * time.Millisecond
-	s, count := scripted(t,
-		identity(), initial, header(106, 106, 105, base.Add(36*time.Second)), responder("node-5-0"),
-		header(107, 107, 106, base.Add(42*time.Second)), header(108, 108, 107, base.Add(48*time.Second)), responder("node-5-0"),
-	)
-	directory := t.TempDir()
-	if err := s.restoreNodeHistory(directory); err != nil {
-		t.Fatal(err)
-	}
+	s, count := scripted(t, responder("node-1-0"), identity(), initial, header(106, 106, 105, base.Add(36*time.Second)))
 	runSampler(t, s)
 	deadline := time.Now().Add(time.Second)
-	for !s.Snapshot().Observing {
-		if time.Now().After(deadline) {
-			t.Fatal("startup observation did not begin")
-		}
-		time.Sleep(3 * time.Millisecond)
+	for s.Snapshot().NodeCheckedAt == nil && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	startup := s.Snapshot()
+	if startup.NodeLabel != "node-1-0" || startup.Block != nil || startup.ChainID != 0 || count.Load() != 1 {
+		t.Fatalf("unexpected startup: %+v, calls=%d", startup, count.Load())
+	}
+	if s.Request() != 0 {
+		t.Fatal("block request rejected")
 	}
 	var readers sync.WaitGroup
 	for range 24 {
@@ -164,49 +152,31 @@ func TestObservationStartsOnceAndRefreshesOnlyOnRequest(t *testing.T) {
 		})
 	}
 	readers.Wait()
-
-	var firstSample *time.Time
-	for time.Now().Before(deadline) {
-		snapshot := s.Snapshot()
-		if snapshot.Block != nil && snapshot.Block.Height == 100 {
-			firstSample = snapshot.LastSuccessfulAt
-			break
-		}
-		time.Sleep(3 * time.Millisecond)
-	}
 	first := finished(t, s, nil)
-	if first.Block == nil || first.Block.Height != 106 || first.Progress != "advanced" ||
-		first.AverageBlockSeconds == nil || *first.AverageBlockSeconds != 6 || first.BlockTimeIntervals != 6 ||
-		len(first.KnownNodes) != 1 || count.Load() != 4 {
-		t.Fatalf("unexpected startup result: %+v, upstream calls: %d", first, count.Load())
-	}
-	if firstSample == nil || first.LastSuccessfulAt.Sub(*firstSample) < s.secondDelay-5*time.Millisecond {
-		t.Fatal("the second block read did not wait for the first block response")
-	}
-
-	time.Sleep(s.duration + 30*time.Millisecond)
-	if count.Load() != 4 || s.Snapshot().Observing {
-		t.Fatal("the sampler continued querying after the startup window")
+	if first.Block == nil || first.Block.Height != 100 || first.AverageBlockSeconds != nil ||
+		first.NodeRPC != startup.NodeRPC || count.Load() != 3 {
+		t.Fatalf("unexpected first block: %+v, calls=%d", first, count.Load())
 	}
 	if s.Request() != 0 {
 		t.Fatal("an idle sampler should accept an explicit observation")
 	}
 	second := finished(t, s, first.LastAttemptAt)
-	if second.Block.Height != 108 || second.DataStatus != "valid" ||
-		second.AverageBlockSeconds == nil || *second.AverageBlockSeconds != 6 || second.BlockTimeIntervals != 1 ||
-		len(second.KnownNodes) != 1 || count.Load() != 7 {
-		t.Fatalf("the second observation did not reuse the chain ID: %+v, upstream calls: %d", second, count.Load())
+	if second.Block.Height != 106 || second.DataStatus != "valid" ||
+		second.AverageBlockSeconds == nil || *second.AverageBlockSeconds != 6 || second.BlockTimeIntervals != 6 ||
+		second.AverageSampledAt == nil || !second.AverageSampledAt.Equal(*second.LastSuccessfulAt) ||
+		second.NodeRPC != startup.NodeRPC || count.Load() != 4 {
+		t.Fatalf("expected a single head refresh and a locally measured average: %+v, calls=%d", second, count.Load())
 	}
-	reopened := newSampler(false, s.endpoint, s.client)
-	if err := reopened.restoreNodeHistory(directory); err != nil {
-		t.Fatal(err)
+}
+
+func checkBlock(t *testing.T, s *Sampler) Snapshot {
+	t.Helper()
+	if s.Request() != 0 {
+		t.Fatal("block request rejected")
 	}
-	saved := reopened.Snapshot().KnownNodes
-	if len(saved) != 1 || saved[0].Label != "node-5-0" ||
-		!saved[0].FirstSeen.Equal(first.KnownNodes[0].FirstSeen) ||
-		!saved[0].LastSeen.After(first.KnownNodes[0].LastSeen) {
-		t.Fatalf("node history did not survive refresh and reload: %+v", saved)
-	}
+	<-s.requests
+	s.sampleBlock(context.Background(), false)
+	return s.Snapshot()
 }
 
 func TestInvalidResponsesKeepLastSuccessfulSnapshot(t *testing.T) {
@@ -220,24 +190,19 @@ func TestInvalidResponsesKeepLastSuccessfulSnapshot(t *testing.T) {
 		{"wrong envelope ID", reply{method: "eth_getBlockByNumber", body: `{"jsonrpc":"2.0","id":999,"result":{}}`}, "invalid_response"},
 		{"oversized body", reply{method: "eth_getBlockByNumber", body: strings.Repeat("x", maxResponseBytes+1)}, "invalid_response"},
 		{"null block", reply{method: "eth_getBlockByNumber", params: `["latest",false]`}, "missing_block"},
-		{"genesis", header(0, 1, 0, base), "head_regressed"},
+		{"genesis", header(0, 1, 0, base), "invalid_block"},
 		{"regressed head", header(99, 99, 98, base), "head_regressed"},
 		{"conflicting parent", header(101, 101, 50, base.Add(6*time.Second)), "head_inconsistent"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			block := header(100, 100, 99, base)
-			client := reply{method: "web3_clientVersion", result: "Geth/v1.17.3-stable/linux-amd64/go1.26.4"}
-			nextBlock := header(101, 101, 100, base.Add(6*time.Second))
-			s, count := scripted(t, identity(), block, nextBlock, client, tt.bad, tt.bad)
-			runSampler(t, s)
-			before := finished(t, s, nil)
-			time.Sleep(s.rpcWait(publicRPCPerMinute))
-			s.Request()
-			after := finished(t, s, before.LastAttemptAt)
-			if before.Block == nil || before.Progress != "advanced" || before.AverageBlockSeconds == nil ||
+			s, count := scripted(t, identity(), block, tt.bad)
+			before := checkBlock(t, s)
+			after := checkBlock(t, s)
+			if before.Block == nil || before.Progress != "observed" || before.AverageBlockSeconds != nil ||
 				after.Block != before.Block || after.LastSuccessfulAt != before.LastSuccessfulAt ||
-				after.DataStatus != tt.status || len(after.KnownNodes) != 0 || count.Load() != 6 {
+				after.DataStatus != tt.status || len(after.KnownNodes) != 0 || count.Load() != 3 {
 				t.Fatalf("the last valid sample was lost or failure misclassified: before=%+v after=%+v", before, after)
 			}
 		})
@@ -247,48 +212,47 @@ func TestInvalidResponsesKeepLastSuccessfulSnapshot(t *testing.T) {
 func TestWrongChainAndRateLimitDoNotProbeAgain(t *testing.T) {
 	t.Run("wrong chain", func(t *testing.T) {
 		s, count := scripted(t, reply{method: "eth_chainId", result: "0x1"})
-		runSampler(t, s)
-		got := finished(t, s, nil)
+		got := checkBlock(t, s)
 		if got.ChainID != 0 || got.Block != nil || got.DataStatus != "wrong_chain" || count.Load() != 1 {
 			t.Fatalf("unexpected chain was accepted: %+v", got)
 		}
 	})
 	t.Run("rate limit", func(t *testing.T) {
 		s, count := scripted(t, identity(), reply{method: "eth_getBlockByNumber", status: 429, header: "90"})
-		runSampler(t, s)
-		got := finished(t, s, nil)
+		got := checkBlock(t, s)
 		delay := s.Request()
 		if got.DataStatus != "rate_limited" || got.RPC.HTTPStatus != 429 || count.Load() != 2 || delay < 89*time.Second || delay > 90*time.Second {
 			t.Fatalf("rate limit did not stop the round and set a cooldown: status=%q calls=%d wait=%v", got.DataStatus, count.Load(), delay)
 		}
 	})
-	t.Run("rate limit on node label", func(t *testing.T) {
-		base := time.Now().Add(-10 * time.Second)
-		s, count := scripted(t, identity(), header(100, 100, 99, base), header(101, 101, 100, base.Add(6*time.Second)),
-			reply{method: "web3_clientVersion", status: 429, header: "90"})
-		runSampler(t, s)
-		got := finished(t, s, nil)
-		if got.DataStatus != "valid" || got.Block == nil || count.Load() != 4 || s.Request() < 89*time.Second {
-			t.Fatalf("node label failure did not preserve the block and end the round: result=%+v calls=%d", got, count.Load())
-		}
-	})
 }
 
-func TestTimedOutSecondHeadUsesVerifiedParent(t *testing.T) {
-	base := time.Now().Add(-10 * time.Second)
-	first := header(100, 100, 99, base)
-	parent := parentHeader(99, 99, 98, base.Add(-6*time.Second))
-	parent.delay = 45 * time.Millisecond
-	s, count := scripted(t, identity(), first,
-		reply{method: "eth_getBlockByNumber", wait: true}, parent)
-	s.duration = 400 * time.Millisecond
-	runSampler(t, s)
-	got := finished(t, s, nil)
-	if got.DataStatus != "valid" || got.Block == nil || got.Block.Height != 100 ||
-		got.AverageBlockSeconds == nil || *got.AverageBlockSeconds != 6 || got.BlockTimeIntervals != 1 ||
-		got.RPC.HTTPStatus != 200 || got.RPC.ResponseTimeMS == nil || *got.RPC.ResponseTimeMS < parent.delay.Milliseconds() ||
-		len(got.KnownNodes) != 0 || count.Load() != 4 {
-		t.Fatalf("the parent lookup lost the valid result: snapshot=%+v rpc=%+v calls=%d", got, got.RPC, count.Load())
+func TestTimeoutStopsRoundAndBlocksManualRefresh(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		replies []reply
+	}{
+		{"chain", []reply{{method: "eth_chainId", wait: true}}},
+		{"head", []reply{identity(), {method: "eth_getBlockByNumber", wait: true}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, count := scripted(t, tt.replies...)
+			got := checkBlock(t, s)
+			wait := s.RequestWithReason()
+			reading := got.RPC
+			if tt.name == "chain" {
+				reading = got.ChainRPC
+			}
+			if reading == nil || reading.Timing == nil || reading.Timing.Phase != "first_byte" || reading.Timing.FirstByte != nil ||
+				got.DataStatus != "timeout" || got.Block != nil || int(count.Load()) != len(tt.replies) ||
+				(got.RPC == nil) != (tt.name == "chain") || !wait.Upstream || wait.Duration < 59*time.Second || wait.Duration > time.Minute {
+				t.Fatalf("unexpected timeout: %+v, calls=%d, wait=%+v", got, count.Load(), wait)
+			}
+			s.SetMonitoring(true)
+			if delay, enabled := s.monitorDelay(); !enabled || delay < 59*time.Second {
+				t.Fatalf("monitoring ignored the timeout: %s", delay)
+			}
+		})
 	}
 }
 
@@ -306,95 +270,12 @@ func TestOverloadStopsRoundWithoutFurtherProbes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s, count := scripted(t, identity(), tt.bad)
 			s.rpcWindow = time.Minute
-			runSampler(t, s)
-			got := finished(t, s, nil)
+			got := checkBlock(t, s)
 			wait := s.RequestWithReason()
 			if got.DataStatus != tt.status || count.Load() != 2 || !wait.Upstream ||
 				wait.Duration < tt.wait-time.Second || wait.Duration > tt.wait {
 				t.Fatalf("status=%s calls=%d wait=%+v", got.DataStatus, count.Load(), wait)
 			}
 		})
-	}
-}
-
-func TestParentTimeoutClearsPreviousRPCReading(t *testing.T) {
-	head := header(100, 100, 99, time.Now().Add(-10*time.Second))
-	s, count := scripted(t, identity(), head, head, reply{method: "eth_getBlockByHash", wait: true})
-	s.duration = time.Second
-	runSampler(t, s)
-	got := finished(t, s, nil)
-	if count.Load() != 4 || got.BlockTimeIssue != "timeout" || got.RPC.Issue != "timeout" ||
-		got.RPC.HTTPStatus != 0 || got.RPC.ResponseTimeMS != nil {
-		t.Fatalf("timeout retained the previous RPC reading: %+v", got.RPC)
-	}
-}
-
-func TestRefreshReusesVerifiedParent(t *testing.T) {
-	base := time.Now().Add(-20 * time.Second).Truncate(time.Second)
-	previous := header(100, 100, 99, base)
-	head := header(101, 101, 100, base.Add(6*time.Second))
-	parent := parentHeader(100, 100, 99, base)
-	for _, tt := range []struct {
-		name    string
-		initial []reply
-	}{
-		{"previous head", []reply{identity(), previous, head, responder("node-1-0")}},
-		{"previous parent lookup", []reply{identity(), head, head, parent}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			s, count := scripted(t, append(tt.initial, head, head)...)
-			s.secondDelay = 20 * time.Millisecond
-			runSampler(t, s)
-			first := finished(t, s, nil)
-			if first.AverageBlockSeconds == nil || *first.AverageBlockSeconds != 6 || count.Load() != 4 {
-				t.Fatalf("unexpected initial observation: %+v, calls=%d", first, count.Load())
-			}
-			time.Sleep(s.rpcWait(publicRPCPerMinute))
-			if s.Request() != 0 {
-				t.Fatal("refresh was denied")
-			}
-			got := finished(t, s, first.LastAttemptAt)
-			if got.AverageBlockSeconds == nil || *got.AverageBlockSeconds != 6 || got.BlockTimeIntervals != 1 ||
-				got.BlockTimeIssue != "" || got.Progress != "unchanged" || count.Load() != 6 {
-				t.Fatalf("refresh did not reuse the parent: %+v, calls=%d", got, count.Load())
-			}
-		})
-	}
-}
-
-func TestParentCacheRequiresMatchingHashAndHeight(t *testing.T) {
-	base := time.Now().Add(-10 * time.Second)
-	head := header(101, 101, 100, base)
-	parent := parentHeader(100, 100, 99, base.Add(-6*time.Second))
-	for _, tt := range []struct {
-		name   string
-		cached Block
-	}{
-		{"different hash", Block{Height: 100, Hash: fmt.Sprintf("0x%064x", 98), Timestamp: base.Add(-3 * time.Second)}},
-		{"different height", Block{Height: 99, Hash: fmt.Sprintf("0x%064x", 100), Timestamp: base.Add(-3 * time.Second)}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			s, count := scripted(t, identity(), head, head, parent)
-			s.lastParent = &tt.cached
-			runSampler(t, s)
-			got := finished(t, s, nil)
-			if got.AverageBlockSeconds == nil || *got.AverageBlockSeconds != 6 || count.Load() != 4 {
-				t.Fatalf("expected a fresh lookup for a mismatched parent: %+v, calls=%d", got, count.Load())
-			}
-		})
-	}
-}
-
-func TestParentLookupRejectsDifferentHash(t *testing.T) {
-	base := time.Now().Add(-10 * time.Second)
-	head := header(100, 100, 99, base)
-	parent := parentHeader(99, 99, 98, base.Add(-6*time.Second))
-	parent.result.(map[string]string)["hash"] = fmt.Sprintf("0x%064x", 123)
-	s, count := scripted(t, identity(), head, head, parent)
-	runSampler(t, s)
-	got := finished(t, s, nil)
-	if got.AverageBlockSeconds != nil || got.BlockTimeIssue != "head_inconsistent" ||
-		got.Block == nil || got.Block.Height != 100 || count.Load() != 4 {
-		t.Fatalf("unexpected result with an unrelated parent: %+v", got)
 	}
 }

@@ -2,83 +2,112 @@ package network
 
 import (
 	"context"
-	"net/http"
 	"testing"
 	"time"
 )
 
-func TestMonitoringReadsOnlyHeadAndKeepsLastValidSample(t *testing.T) {
-	base := time.Now().Add(-40 * time.Second)
-	rateLimited := reply{method: "eth_getBlockByNumber", status: http.StatusTooManyRequests, header: "120"}
-	s, count := scripted(t, identity(), header(100, 100, 99, base),
-		header(102, 102, 101, base.Add(12*time.Second)), responder("node-2-0"),
-		header(104, 104, 103, base.Add(24*time.Second)), reply{method: "eth_getBlockByNumber", wait: true}, rateLimited)
-	s.monitorInterval = 180 * time.Millisecond
-	runSampler(t, s)
-	first := finished(t, s, nil)
-	if first.Monitoring || count.Load() != 4 {
-		t.Fatal("continuous monitoring must start off")
-	}
+func TestMonitoringReadsOnlyNodesAndPreservesBlock(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	s, count := scripted(t, identity(), header(100, 100, 99, now), responder("node-2-0"),
+		reply{method: "web3_clientVersion", wait: true}, responder("node-5-0"))
+	s.now = func() time.Time { return now }
+	s.rpcWindow = time.Minute
+	first := checkBlock(t, s)
 	s.SetMonitoring(true)
-	s.SetMonitoring(true)
-	monitored := finished(t, s, first.LastAttemptAt)
-	if !monitored.Monitoring || monitored.Block.Height != 104 || monitored.Progress != "advanced" ||
-		monitored.AverageBlockSeconds == nil || *monitored.AverageBlockSeconds != 6 ||
-		monitored.BlockTimeIntervals != 2 || len(monitored.KnownNodes) != 1 ||
-		!monitored.KnownNodes[0].LastSeen.Equal(first.KnownNodes[0].LastSeen) {
+	s.sampleNode(context.Background(), false)
+	monitored := s.Snapshot()
+	if monitored.NodeLabel != "node-2-0" || monitored.NodeRPC.ResponseTimeMS == nil ||
+		monitored.Block != first.Block || monitored.RPC != first.RPC || count.Load() != 3 {
 		t.Fatalf("unexpected continuous sample: %+v", monitored)
 	}
-	timeout := finished(t, s, monitored.LastAttemptAt)
-	if timeout.DataStatus != "timeout" || timeout.RPC.HTTPStatus != 0 || timeout.Block != monitored.Block ||
-		timeout.LastSuccessfulAt != monitored.LastSuccessfulAt || timeout.AverageBlockSeconds != monitored.AverageBlockSeconds {
-		t.Fatalf("timeout was misclassified or replaced the last valid data: %+v", timeout)
+	s.sampleNode(context.Background(), false)
+	now = now.Add(s.monitorInterval)
+	s.sampleNode(context.Background(), false)
+	timeout := s.Snapshot()
+	if timeout.NodeRPC.Issue != "timeout" || timeout.NodeRPC.Timing.Phase != "first_byte" ||
+		timeout.NodeLabel != "" || timeout.Block != first.Block || timeout.RPC != first.RPC ||
+		s.Request() != time.Minute || count.Load() != 4 {
+		t.Fatalf("node timeout affected the block or cooldown: %+v", timeout)
 	}
-	throttled := finished(t, s, timeout.LastAttemptAt)
-	if throttled.DataStatus != "rate_limited" || throttled.Block != monitored.Block ||
-		throttled.LastSuccessfulAt != monitored.LastSuccessfulAt || s.Request() < 119*time.Second {
-		t.Fatalf("upstream cooldown did not preserve the sample and apply to manual refresh: %+v", throttled)
-	}
-	s.SetMonitoring(false)
-	if s.Snapshot().Monitoring {
-		t.Fatal("monitoring is still enabled after stopping")
-	}
-	s.SetMonitoring(true)
-	s.SetMonitoring(false)
-	time.Sleep(2 * s.monitorInterval)
-	if count.Load() != 7 {
-		t.Fatalf("unexpected calls after stop or during cooldown: %d", count.Load())
+	now = now.Add(time.Minute)
+	s.sampleNode(context.Background(), false)
+	if got := s.Snapshot(); got.NodeLabel != "node-5-0" || len(got.KnownNodes) != 2 || count.Load() != 5 {
+		t.Fatalf("unexpected recovery: %+v", got)
 	}
 }
 
 func TestMonitoringConfirmsProgressOnALowerHead(t *testing.T) {
 	stamp := time.Now().Truncate(time.Second)
 	lower := header(105, 105, 104, stamp.Add(-24*time.Second))
-	s, count := scripted(t, identity(), header(108, 108, 107, stamp.Add(-48*time.Second)),
-		header(110, 110, 109, stamp.Add(-36*time.Second)), responder("node-2-0"),
+	s, count := scripted(t, identity(), header(110, 110, 109, stamp.Add(-36*time.Second)),
 		header(104, 104, 103, stamp.Add(-42*time.Second)), lower, lower,
 		header(106, 306, 305, stamp.Add(-18*time.Second)), header(107, 307, 306, stamp.Add(-12*time.Second)))
-	s.monitorInterval = 120 * time.Millisecond
-	runSampler(t, s)
-	first := finished(t, s, nil)
-	if !s.SetMonitoring(true) {
-		t.Fatal("monitoring was rejected after the observation finished")
-	}
-	attempt := first.LastAttemptAt
-	for range 4 {
-		pending := finished(t, s, attempt)
+	now := stamp
+	s.now = func() time.Time { return now }
+	s.rpcWindow = time.Minute
+	first := checkBlock(t, s)
+	for i := range 4 {
+		now = now.Add(30 * time.Second)
+		pending := checkBlock(t, s)
 		if pending.DataStatus != "head_regressed" || pending.RPC.HTTPStatus != 200 ||
+			pending.RepeatedHeadRegression != (i > 0) ||
 			pending.Block != first.Block || pending.LastSuccessfulAt != first.LastSuccessfulAt {
 			t.Fatalf("an unconfirmed lower head replaced a valid sample: %+v", pending)
 		}
-		attempt = pending.LastAttemptAt
 	}
-	recovered := finished(t, s, attempt)
-	if recovered.DataStatus != "valid" || recovered.Progress != "recovered" || recovered.Block.Height != 107 ||
+	now = now.Add(30 * time.Second)
+	recovered := checkBlock(t, s)
+	if recovered.DataStatus != "valid" || recovered.RepeatedHeadRegression || recovered.Progress != "recovered" || recovered.Block.Height != 107 ||
 		recovered.AverageBlockSeconds == nil || *recovered.AverageBlockSeconds != 6 ||
-		recovered.BlockTimeIntervals != 1 || count.Load() != 9 {
+		recovered.BlockTimeIntervals != 1 || count.Load() != 7 {
 		t.Fatalf("monitoring did not recover through regular head reads: %+v, requests=%d", recovered, count.Load())
 	}
 	s.SetMonitoring(false)
+}
+
+func TestHeadFreshnessUsesSuccessfulReadsInsteadOfBlockAge(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	head := header(100, 100, 99, now.Add(-65*time.Second))
+	s, count := scripted(t, head, head, head, header(101, 101, 100, now.Add(130*time.Second)))
+	s.now = func() time.Time { return now }
+	s.rpcWindow = time.Minute
+	s.latest.Store(&Snapshot{Enabled: true, ChainID: expectedChainID})
+	s.SetMonitoring(true)
+	for _, stale := range []bool{false, false, true, false} {
+		checkBlock(t, s)
+		got := s.Snapshot()
+		if got.BlockStale != stale || got.DataStatus != "valid" || got.SampleAgeSeconds == nil || *got.SampleAgeSeconds != 0 {
+			t.Fatalf("unexpected freshness after %d requests: %+v", count.Load(), got)
+		}
+		now = now.Add(s.monitorInterval)
+		if s.Snapshot().BlockStale != stale {
+			t.Fatal("reading the snapshot changed the warning")
+		}
+	}
+	if count.Load() != 4 {
+		t.Fatalf("unexpected request count: %d", count.Load())
+	}
+}
+
+func TestFailedHeadRemainsVisibleAfterMonitoringStops(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	s, count := scripted(t, header(100, 100, 99, now.Add(-2*time.Second)),
+		reply{method: "eth_getBlockByNumber", wait: true})
+	s.now = func() time.Time { return now }
+	s.latest.Store(&Snapshot{Enabled: true, ChainID: expectedChainID})
+	s.SetMonitoring(true)
+	checkBlock(t, s)
+	now = now.Add(s.monitorInterval)
+	checkBlock(t, s)
+	now = now.Add(20 * time.Second)
+	active := s.Snapshot()
+	s.SetMonitoring(false)
+	stopped := s.Snapshot()
+	if count.Load() != 2 || !active.BlockStale || !stopped.BlockStale || stopped.HeadIssue != "timeout" ||
+		*active.BlockAgeSeconds != 2 || *stopped.BlockAgeSeconds != 2 ||
+		*active.SampleAgeSeconds != 65 || *stopped.SampleAgeSeconds != 65 {
+		t.Fatalf("unexpected freshness after stopping: active=%+v stopped=%+v", active, stopped)
+	}
 }
 
 func TestMonitoringLabelsThePreviousAverageAfterASamplingGap(t *testing.T) {
@@ -93,7 +122,7 @@ func TestMonitoringLabelsThePreviousAverageAfterASamplingGap(t *testing.T) {
 	measureBlockTime(&next, Block{Height: 99, Timestamp: old.Add(-6 * time.Second)}, *next.Block, old)
 	s.latest.Store(&next)
 	s.SetMonitoring(true)
-	s.monitorOnce(context.Background())
+	checkBlock(t, s)
 	got := s.Snapshot()
 	if got.DataStatus != "valid" || got.Block.Height != 125 || got.LastSuccessfulAt.Equal(old) ||
 		got.AverageBlockSeconds == nil || *got.AverageBlockSeconds != 6 || !got.BlockTimeStale {
@@ -128,16 +157,16 @@ func TestSharedRPCRollingBudget(t *testing.T) {
 	if failed := s.admitRPC(ctx); failed == nil || failed.status != "budget_wait" {
 		t.Fatalf("a sixth request was accepted: %+v", failed)
 	}
-	if got := s.RequestWithReason(); got.Duration != 57*time.Second || got.Upstream {
+	if got := s.RequestWithReason(); got.Duration != 56*time.Second || got.Upstream {
 		t.Fatalf("manual round did not reserve the minimum number of requests: %+v", got)
 	}
 	s.SetMonitoring(true)
-	if wait, ok := s.monitorDelay(); !ok || wait != 56*time.Second {
+	if wait, ok := s.monitorDelay(); !ok || wait != 55*time.Second {
 		t.Fatalf("monitoring did not share the budget: wait=%s enabled=%t", wait, ok)
 	}
 	now = now.Add(10 * time.Second)
 	schedule := s.Snapshot().MonitoringSchedule
-	if schedule == nil || schedule.RemainingMS != 46000 || schedule.TotalMS != 56000 {
+	if schedule == nil || schedule.RemainingMS != 45000 || schedule.TotalMS != 55000 {
 		t.Fatalf("snapshot did not expose the remaining budget wait: %+v", schedule)
 	}
 	now = now.Add(45 * time.Second)
@@ -161,24 +190,15 @@ func TestSharedRPCRollingBudget(t *testing.T) {
 	}
 }
 
-func TestRefreshSharesInFlightMonitorHead(t *testing.T) {
-	stamp := time.Now().Add(-10 * time.Second)
-	first := header(100, 100, 99, stamp)
-	first.delay = 50 * time.Millisecond
-	s, count := scripted(t, first, header(101, 101, 100, stamp.Add(6*time.Second)), responder("node-1-0"))
-	s.rpcWindow = time.Minute
-	s.duration = time.Second
+func TestBlockRequestDuringNodeCheckIsQueued(t *testing.T) {
+	node := responder("node-5-0")
+	node.delay = 50 * time.Millisecond
+	s, count := scripted(t, node, identity(), header(100, 100, 99, time.Now()))
 	s.client.Timeout = time.Second
-	s.latest.Store(&Snapshot{Enabled: true, ChainID: expectedChainID})
-	for range 3 {
-		if failed := s.admitRPC(context.Background()); failed != nil {
-			t.Fatal(failed)
-		}
-	}
 	s.SetMonitoring(true)
 	done := make(chan struct{})
 	go func() {
-		s.monitorOnce(context.Background())
+		s.sampleNode(context.Background(), false)
 		close(done)
 	}()
 	deadline := time.Now().Add(time.Second)
@@ -186,16 +206,80 @@ func TestRefreshSharesInFlightMonitorHead(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	if count.Load() != 1 || s.Request() != 0 {
-		t.Fatal("refresh should need only one additional request while the first head is in flight")
+		t.Fatal("expected a queued block request")
 	}
-	s.SetMonitoring(false)
 	<-done
+	if !s.Snapshot().Observing || len(s.requests) != 1 {
+		t.Fatal("the node check lost the requested block")
+	}
 	<-s.requests
-	s.observe(context.Background())
+	s.sampleBlock(context.Background(), false)
 	got := s.Snapshot()
-	if got.Observing || got.Monitoring || got.Block == nil || got.Block.Height != 101 ||
-		got.AverageBlockSeconds == nil || *got.AverageBlockSeconds != 6 || count.Load() != 2 {
-		t.Fatalf("the observation did not reuse the monitoring head: %+v, calls=%d", got, count.Load())
+	if got.Observing || got.Block == nil || got.Block.Height != 100 || got.NodeLabel != "node-5-0" || count.Load() != 3 {
+		t.Fatalf("unexpected block result: %+v", got)
+	}
+}
+
+func TestAutomaticBlockChecksUseSeparateSlots(t *testing.T) {
+	start := time.Now().Truncate(time.Second)
+	now := start
+	node := responder("node-2-0")
+	s, count := scripted(t, node, node, identity(), node, header(100, 100, 99, start.Add(11*time.Minute)), node)
+	s.now = func() time.Time { return now }
+	s.rpcWindow = time.Minute
+	s.SetMonitoring(true)
+	ctx := context.Background()
+	s.monitorOnce(ctx)
+	now = start.Add(blockInterval)
+	s.monitorOnce(ctx)
+	if count.Load() != 2 || s.Snapshot().MonitoringSchedule.RemainingMS != 22500 {
+		t.Fatal("expected a separate slot halfway to the next node")
+	}
+	now = now.Add(s.monitorInterval / 2)
+	s.monitorOnce(ctx)
+	if got := s.Snapshot(); got.ChainID != expectedChainID || got.Block != nil || count.Load() != 3 {
+		t.Fatalf("chain verification must use its own slot: %+v", got)
+	}
+	now = now.Add(s.monitorInterval / 2)
+	s.monitorOnce(ctx)
+	now = now.Add(s.monitorInterval / 2)
+	s.monitorOnce(ctx)
+	if got := s.Snapshot(); got.Block == nil || got.Block.Height != 100 || !got.Monitoring ||
+		got.NodeLabel != "node-2-0" || count.Load() != 5 || got.MonitoringSchedule.RemainingMS != 22500 {
+		t.Fatalf("unexpected block result or changed node cadence: %+v", got)
+	}
+	now = now.Add(s.monitorInterval / 2)
+	s.monitorOnce(ctx)
+	if count.Load() != 6 || s.Snapshot().MonitoringSchedule.RemainingMS != 45000 {
+		t.Fatal("the next block check should be deferred")
+	}
+}
+
+func TestAutomaticBlockChecksSkipUnhealthyOrBusySlots(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		now := time.Now()
+		node := reply{method: "web3_clientVersion", wait: true}
+		if busy {
+			node = responder("node-1-0")
+		}
+		s, count := scripted(t, node)
+		s.now = func() time.Time { return now }
+		s.rpcWindow = time.Minute
+		s.SetMonitoring(true)
+		now = now.Add(blockInterval)
+		if busy {
+			for range publicRPCPerMinute - 2 {
+				if failed := s.admitRPC(context.Background()); failed != nil {
+					t.Fatal(failed)
+				}
+			}
+		}
+		s.monitorOnce(context.Background())
+		now = now.Add(s.monitorInterval / 2)
+		s.monitorOnce(context.Background())
+		if count.Load() != 1 || !s.blockSlot.IsZero() {
+			t.Fatal("the block check should have been skipped")
+		}
 	}
 }
 
@@ -203,7 +287,7 @@ func TestRepeatedUpstreamCooldowns(t *testing.T) {
 	s := newSampler(true, "", nil)
 	now := time.Now()
 	s.now = func() time.Time { return now }
-	for _, delay := range []time.Duration{time.Minute, 90 * time.Second, 180 * time.Second, 180 * time.Second} {
+	for _, delay := range []time.Duration{time.Minute, 120 * time.Second, 240 * time.Second, 240 * time.Second} {
 		s.pauseRPC(0)
 		if wait := s.RequestWithReason(); !wait.Upstream || wait.Duration != delay {
 			t.Fatalf("expected a shared cooldown of %s, got %+v", delay, wait)
@@ -217,45 +301,30 @@ func TestRepeatedUpstreamCooldowns(t *testing.T) {
 	}
 }
 
-func TestCachedParentNeedsNoRemainingRPCBudget(t *testing.T) {
-	stamp := time.Now().Add(-10 * time.Second).Truncate(time.Second)
-	head := header(100, 100, 99, stamp)
-	s, count := scripted(t, head, head)
-	s.rpcWindow = time.Minute
-	s.latest.Store(&Snapshot{Enabled: true, ChainID: expectedChainID})
-	s.lastParent = &Block{Height: 99, Hash: head.result.(map[string]string)["parentHash"], Timestamp: stamp.Add(-6 * time.Second)}
-	for range publicRPCPerMinute - 2 {
-		if failed := s.admitRPC(context.Background()); failed != nil {
-			t.Fatal(failed)
-		}
+func TestNodeHistoryAndResponseBodyTimeout(t *testing.T) {
+	s, count := scripted(t, responder("node-1-0"), reply{method: "web3_clientVersion", delay: time.Second})
+	directory := t.TempDir()
+	if err := s.restoreNodeHistory(directory); err != nil {
+		t.Fatal(err)
 	}
-	runSampler(t, s)
-	got := finished(t, s, nil)
-	if got.AverageBlockSeconds == nil || *got.AverageBlockSeconds != 6 || count.Load() != 2 || s.rpcWait(1) == 0 {
-		t.Fatalf("expected a local interval with no remaining RPC budget: %+v, calls=%d", got, count.Load())
+	s.sampleNode(context.Background(), true)
+	got := s.Snapshot()
+	if got.NodeRPC.Timing.FirstByte == nil || got.NodeRPC.Timing.TLS == nil || got.NodeRPC.Timing.TCP == nil ||
+		got.NodeRPC.Timing.Phase != "complete" || got.NodeLabel != "node-1-0" {
+		t.Fatalf("missing node timings: %+v", got.NodeRPC)
 	}
-}
-
-func TestManualObservationReservesParentLookupOverNodeLabel(t *testing.T) {
-	stamp := time.Now().Add(-10 * time.Second)
-	head := header(100, 100, 99, stamp)
-	s, count := scripted(t, head, head, parentHeader(99, 99, 98, stamp.Add(-6*time.Second)))
-	s.rpcWindow = time.Minute
-	s.duration = 2 * time.Second
-	next := *s.latest.Load()
-	next.ChainID = expectedChainID
-	s.latest.Store(&next)
-	for range 2 {
-		if failed := s.admitRPC(context.Background()); failed != nil {
-			t.Fatalf("could not account for earlier head reads: %+v", failed)
-		}
+	s.sampleNode(context.Background(), true)
+	timeout := s.Snapshot()
+	if timeout.NodeRPC.Issue != "timeout" || timeout.NodeRPC.Timing.Phase != "body" ||
+		timeout.NodeRPC.HTTPStatus != 200 || timeout.NodeRPC.Timing.FirstByte == nil || count.Load() != 2 {
+		t.Fatalf("expected a response body timeout: %+v", timeout.NodeRPC)
 	}
-	runSampler(t, s)
-	observation := finished(t, s, nil)
-	if observation.AverageBlockSeconds == nil || *observation.AverageBlockSeconds != 6 || count.Load() != 3 {
-		t.Fatalf("remaining budget was not used for a block interval: %+v, calls=%d", observation, count.Load())
+	reopened := newSampler(false, s.endpoint, s.client)
+	if err := reopened.restoreNodeHistory(directory); err != nil {
+		t.Fatal(err)
 	}
-	if observation.LastAttemptAt.Sub(observation.observationStart) >= s.duration {
-		t.Fatal("the completed observation waited for its deadline")
+	saved := reopened.Snapshot().KnownNodes
+	if len(saved) != 1 || saved[0] != got.KnownNodes[0] {
+		t.Fatalf("node history did not survive reload: %+v", saved)
 	}
 }

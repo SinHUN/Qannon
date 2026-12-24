@@ -17,38 +17,45 @@ import (
 const (
 	expectedChainID    = 1121
 	observationWindow  = 60 * time.Second
-	secondSampleDelay  = 24 * time.Second
-	staleAge           = 45 * time.Second
-	monitoringStaleAge = time.Minute
+	blockInterval      = 10 * time.Minute
+	unchangedHeadLimit = 2
 )
 
 var responderPattern = regexp.MustCompile(`(?:^|/)QAN-NODE-(node-[0-9]{1,8}-[0-9]{1,8})(?:/|$)`)
 
 type Snapshot struct {
-	Enabled             bool                `json:"enabled"`
-	Name                string              `json:"name"`
-	ChainID             uint64              `json:"chainId,omitempty"`
-	RPC                 *RPCReading         `json:"rpc,omitempty"`
-	KnownNodes          []ObservedNode      `json:"knownNodes,omitempty"`
-	NodeHistoryError    bool                `json:"nodeHistoryError,omitempty"`
-	DataStatus          string              `json:"dataStatus"`
-	Progress            string              `json:"progress"`
-	Observing           bool                `json:"observing"`
-	Monitoring          bool                `json:"monitoring"`
-	MonitoringSchedule  *MonitoringSchedule `json:"monitoringSchedule,omitempty"`
-	ObservationElapsed  int                 `json:"observationElapsed"`
-	Block               *Block              `json:"block,omitempty"`
-	BlockAgeSeconds     *int64              `json:"blockAgeSeconds,omitempty"`
-	BlockStale          bool                `json:"blockStale"`
-	AverageBlockSeconds *float64            `json:"averageBlockSeconds,omitempty"`
-	BlockTimeIntervals  uint64              `json:"blockTimeIntervals,omitempty"`
-	BlockTimeIssue      string              `json:"blockTimeIssue,omitempty"`
-	BlockTimeStale      bool                `json:"blockTimeStale,omitempty"`
-	LastSuccessfulAt    *time.Time          `json:"lastSuccessfulAt,omitempty"`
-	LastAttemptAt       *time.Time          `json:"lastAttemptAt,omitempty"`
-	observationStart    time.Time
-	averageSampledAt    time.Time
-	lowerHead           *Block
+	Enabled                bool                `json:"enabled"`
+	Name                   string              `json:"name"`
+	ChainID                uint64              `json:"chainId,omitempty"`
+	RPC                    *RPCReading         `json:"rpc,omitempty"`
+	NodeRPC                *RPCReading         `json:"nodeRpc,omitempty"`
+	NodeCheckedAt          *time.Time          `json:"nodeCheckedAt,omitempty"`
+	NodeLabel              string              `json:"nodeLabel,omitempty"`
+	ChainRPC               *RPCReading         `json:"chainRpc,omitempty"`
+	KnownNodes             []ObservedNode      `json:"knownNodes,omitempty"`
+	NodeHistoryError       bool                `json:"nodeHistoryError,omitempty"`
+	DataStatus             string              `json:"dataStatus"`
+	Progress               string              `json:"progress"`
+	Observing              bool                `json:"observing"`
+	Monitoring             bool                `json:"monitoring"`
+	MonitoringSchedule     *MonitoringSchedule `json:"monitoringSchedule,omitempty"`
+	ObservationElapsed     int                 `json:"observationElapsed"`
+	Block                  *Block              `json:"block,omitempty"`
+	BlockAgeSeconds        *int64              `json:"blockAgeSeconds,omitempty"`
+	BlockStale             bool                `json:"blockStale"`
+	HeadIssue              string              `json:"headIssue,omitempty"`
+	RepeatedHeadRegression bool                `json:"repeatedHeadRegression,omitempty"`
+	SampleAgeSeconds       *int64              `json:"sampleAgeSeconds,omitempty"`
+	AverageBlockSeconds    *float64            `json:"averageBlockSeconds,omitempty"`
+	AverageSampledAt       *time.Time          `json:"averageSampledAt,omitempty"`
+	BlockTimeIntervals     uint64              `json:"blockTimeIntervals,omitempty"`
+	BlockTimeIssue         string              `json:"blockTimeIssue,omitempty"`
+	BlockTimeStale         bool                `json:"blockTimeStale,omitempty"`
+	LastSuccessfulAt       *time.Time          `json:"lastSuccessfulAt,omitempty"`
+	LastAttemptAt          *time.Time          `json:"lastAttemptAt,omitempty"`
+	observationStart       time.Time
+	lowerHead              *Block
+	unchangedReads         int
 }
 
 type MonitoringSchedule struct {
@@ -57,9 +64,10 @@ type MonitoringSchedule struct {
 }
 
 type RPCReading struct {
-	Issue          string `json:"issue,omitempty"`
-	HTTPStatus     int    `json:"httpStatus,omitempty"`
-	ResponseTimeMS *int64 `json:"responseTimeMs,omitempty"`
+	Timing         *rpcTiming `json:"timing,omitempty"`
+	Issue          string     `json:"issue,omitempty"`
+	HTTPStatus     int        `json:"httpStatus,omitempty"`
+	ResponseTimeMS *int64     `json:"responseTimeMs,omitempty"`
 }
 
 type Block struct {
@@ -70,21 +78,14 @@ type Block struct {
 	parentHash string
 }
 
-func (b Block) hasParent(parent *Block) bool {
-	return parent != nil && b.Height > 0 && parent.Height == b.Height-1 && parent.Hash == b.parentHash
-}
-
 type Sampler struct {
-	latest      atomic.Pointer[Snapshot]
-	client      *http.Client
-	endpoint    string
-	now         func() time.Time
-	duration    time.Duration
-	secondDelay time.Duration
-	rpcSpacing  time.Duration
-	requestID   uint64
-	history     nodeHistory
-	lastParent  *Block
+	latest     atomic.Pointer[Snapshot]
+	client     *http.Client
+	endpoint   string
+	now        func() time.Time
+	rpcSpacing time.Duration
+	requestID  uint64
+	history    nodeHistory
 
 	mu               sync.Mutex
 	requests         chan struct{}
@@ -95,11 +96,11 @@ type Sampler struct {
 	monitoring       bool
 	monitorWake      chan struct{}
 	monitorCancel    context.CancelFunc
-	monitorRequests  int
 	monitorInterval  time.Duration
 	nextMonitorAt    time.Time
+	nextBlockAt      time.Time
+	blockSlot        time.Time
 	monitorWaitFrom  time.Time
-	monitorFailures  int
 }
 
 func NewSampler(enabled bool, stateDirectory string) *Sampler {
@@ -127,7 +128,7 @@ func (s *Sampler) restoreNodeHistory(directory string) error {
 func newSampler(enabled bool, endpoint string, client *http.Client) *Sampler {
 	s := &Sampler{
 		endpoint: endpoint, client: client, now: time.Now,
-		duration: observationWindow, secondDelay: secondSampleDelay, requests: make(chan struct{}, 1),
+		requests:   make(chan struct{}, 1),
 		rpcSpacing: time.Second,
 		rpcWindow:  time.Minute, monitorInterval: 45 * time.Second, monitorWake: make(chan struct{}, 1),
 	}
@@ -141,7 +142,7 @@ func (s *Sampler) Run(ctx context.Context) {
 	if !s.latest.Load().Enabled {
 		return
 	}
-	s.Request()
+	s.sampleNode(ctx, true)
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
 	defer timer.Stop()
@@ -156,7 +157,7 @@ func (s *Sampler) Run(ctx context.Context) {
 			return
 		case <-s.requests:
 			if ctx.Err() == nil {
-				s.observe(ctx)
+				s.sampleBlock(ctx, false)
 			}
 		case <-s.monitorWake:
 		case <-monitor:
@@ -171,7 +172,7 @@ func (s *Sampler) Request() time.Duration {
 	return s.RequestWithReason().Duration
 }
 
-// RequestWithReason starts a round or joins the active round, including an in-flight monitoring read.
+// RequestWithReason queues a block check or joins the active block check.
 func (s *Sampler) RequestWithReason() RefreshWait {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -180,25 +181,15 @@ func (s *Sampler) RequestWithReason() RefreshWait {
 		return RefreshWait{}
 	}
 	now := s.now()
-	needed := 2
+	needed := 1
 	if next.ChainID == 0 {
 		needed++
-	}
-	if s.monitorCancel != nil {
-		needed -= s.monitorRequests
 	}
 	if delay := s.rpcWaitLocked(now, needed); delay > 0 {
 		return RefreshWait{Duration: delay, Upstream: now.Before(s.retryUntil)}
 	}
 	next.Observing = true
 	next.observationStart = now
-	next.DataStatus = "pending"
-	next.Progress = "unobserved"
-	next.RPC = nil
-	next.AverageBlockSeconds = nil
-	next.BlockTimeIntervals = 0
-	next.BlockTimeIssue = ""
-	next.lowerHead = nil
 	s.latest.Store(&next)
 	s.requests <- struct{}{}
 	return RefreshWait{}
@@ -216,112 +207,42 @@ func (s *Sampler) Snapshot() Snapshot {
 	}
 	s.mu.Unlock()
 	if result.Observing {
-		elapsed := max(0, min(s.duration, now.Sub(result.observationStart)))
+		elapsed := max(0, min(observationWindow, now.Sub(result.observationStart)))
 		result.ObservationElapsed = int(elapsed / time.Second)
 	}
-	if result.Block != nil {
+	if result.LastSuccessfulAt != nil {
+		seconds := int64(max(0, now.Sub(*result.LastSuccessfulAt)) / time.Second)
+		result.SampleAgeSeconds = &seconds
+	}
+	if result.Block != nil && result.LastSuccessfulAt != nil {
 		at := *result.LastSuccessfulAt
-		limit := staleAge
-		if result.Monitoring {
-			at = now
-			limit = monitoringStaleAge
-		}
 		age := max(0, at.Sub(result.Block.Timestamp))
 		seconds := int64(age / time.Second)
 		result.BlockAgeSeconds = &seconds
-		result.BlockStale = age >= limit
+		result.BlockStale = result.HeadIssue != "" || result.unchangedReads >= unchangedHeadLimit
 	}
-	result.BlockTimeStale = result.Monitoring && result.AverageBlockSeconds != nil &&
-		(now.Sub(result.averageSampledAt) > observationWindow || result.BlockTimeIssue != "")
+	result.BlockTimeStale = result.AverageSampledAt != nil &&
+		(result.HeadIssue != "" || result.LastSuccessfulAt == nil || !result.AverageSampledAt.Equal(*result.LastSuccessfulAt) ||
+			now.Sub(*result.AverageSampledAt) > observationWindow)
 	return result
 }
 
-func (s *Sampler) observe(parent context.Context) {
-	next := *s.latest.Load()
-	ctx, cancel := context.WithDeadline(parent, next.observationStart.Add(s.duration))
-	defer cancel()
-	var first *Block
-
-	record := func(failed *failure) {
-		if failed != nil {
-			if first == nil {
-				next.DataStatus = failed.status
-			}
-		} else {
-			now := s.now().UTC()
-			next.DataStatus = "valid"
-			next.LastSuccessfulAt = &now
-			if first == nil {
-				first = next.Block
-			} else {
-				measureBlockTime(&next, *first, *next.Block, now)
-			}
-		}
-		s.publish(next)
+// Count completed head reads, independently of browser polling and optional RPC calls.
+func (next *Snapshot) recordHead(previous *Block, failed *failure, now time.Time) {
+	next.RepeatedHeadRegression = previous != nil && failed != nil &&
+		failed.status == "head_regressed" && next.HeadIssue == "head_regressed"
+	if failed != nil {
+		next.HeadIssue = failed.status
+		next.unchangedReads = 0
+		return
 	}
-	sample := func() time.Time {
-		_, failed := s.sample(ctx, &next, first)
-		completedAt := s.now()
-		if failed != nil {
-			next.BlockTimeIssue = failed.status
-		}
-		record(failed)
-		return completedAt
-	}
-	sampleResponder := func() {
-		var version string
-		if failed := s.call(ctx, &next, "web3_clientVersion", []any{}, &version); failed == nil {
-			if match := responderPattern.FindStringSubmatch(version); match != nil {
-				if err := s.history.remember(match[1], s.now()); err != nil {
-					log.Printf("RPC node history: %v", err)
-					next.NodeHistoryError = true
-				} else if s.history.path != "" {
-					next.NodeHistoryError = false
-				}
-				next.KnownNodes = slices.Clone(s.history.nodes)
-			}
-		}
-		s.publish(next)
-	}
-
-	firstCompletedAt := s.now()
-	if next.RPC != nil {
-		// Monitoring already completed the first attempt for this observation.
-		if next.DataStatus == "valid" {
-			first = next.Block
-			firstCompletedAt = *next.LastSuccessfulAt
-		}
+	next.HeadIssue = ""
+	next.LastSuccessfulAt = &now
+	if previous != nil && previous.Height == next.Block.Height {
+		next.unchangedReads++
 	} else {
-		next.RPC = &RPCReading{}
-		if failed := s.verifyChain(ctx, &next); failed != nil {
-			record(failed)
-		} else {
-			firstCompletedAt = sample()
-		}
+		next.unchangedReads = 0
 	}
-	if next.ChainID != 0 && next.RPC.Issue != "rpc_error" && s.waitForRPC(ctx, firstCompletedAt.Add(s.secondDelay)) {
-		secondCompletedAt := sample()
-		if first != nil && next.RPC.Issue != "rpc_error" {
-			if next.AverageBlockSeconds == nil {
-				s.sampleParent(ctx, &next)
-			} else if s.waitForRPC(ctx, secondCompletedAt.Add(s.rpcSpacing)) {
-				sampleResponder()
-			}
-		}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next.Observing = false
-	s.monitorWaitFrom = s.now()
-	if next.DataStatus == "valid" {
-		s.resetBackoffLocked(s.monitorWaitFrom)
-	}
-	if due := s.monitorWaitFrom.Add(s.monitorInterval); s.monitoring && due.After(s.nextMonitorAt) {
-		s.nextMonitorAt = due
-	}
-	now := s.monitorWaitFrom.UTC()
-	next.LastAttemptAt = &now
-	s.publish(next)
 }
 
 func (s *Sampler) waitForRPC(ctx context.Context, at time.Time) bool {
@@ -338,35 +259,13 @@ func (s *Sampler) waitForRPC(ctx context.Context, at time.Time) bool {
 	}
 }
 
-func (s *Sampler) sampleParent(ctx context.Context, next *Snapshot) {
-	head := *next.Block
-	if head.hasParent(s.lastParent) {
-		measureBlockTime(next, *s.lastParent, head, s.now())
-		s.publish(*next)
-		return
-	}
-	if !s.waitForRPC(ctx, s.now().Add(s.rpcSpacing)) {
-		return
-	}
-	parent, failed := s.readBlock(ctx, next, "eth_getBlockByHash", []any{head.parentHash, false})
-	switch {
-	case failed != nil:
-		next.BlockTimeIssue = failed.status
-	case !head.hasParent(&parent):
-		next.BlockTimeIssue = "head_inconsistent"
-	default:
-		s.lastParent = &parent
-		measureBlockTime(next, parent, head, s.now())
-	}
-	s.publish(*next)
-}
-
 func (s *Sampler) verifyChain(ctx context.Context, next *Snapshot) *failure {
 	if next.ChainID != 0 {
 		return nil
 	}
 	var identity string
-	if failed := s.call(ctx, next, "eth_chainId", []any{}, &identity); failed != nil {
+	next.ChainRPC = &RPCReading{}
+	if failed := s.call(ctx, next.ChainRPC, chainAndBlockTimeout, "eth_chainId", []any{}, &identity); failed != nil {
 		return failed
 	}
 	actual, err := quantity(identity)
@@ -377,29 +276,20 @@ func (s *Sampler) verifyChain(ctx context.Context, next *Snapshot) *failure {
 		return &failure{status: "wrong_chain"}
 	}
 	next.ChainID = actual
-	if !s.waitForRPC(ctx, s.now().Add(s.rpcSpacing)) {
-		if ctx.Err() != nil {
-			return transportFailure(ctx.Err())
-		}
-		return &failure{status: "budget_wait"}
-	}
 	return nil
 }
 
-func (s *Sampler) publish(next Snapshot) {
-	rpc := *next.RPC
-	next.RPC = &rpc
-	s.latest.Store(&next)
-}
-
-func (s *Sampler) sample(ctx context.Context, next *Snapshot, first *Block) (Block, *failure) {
-	block, failed := s.readBlock(ctx, next, "eth_getBlockByNumber", []any{"latest", false})
+func (s *Sampler) sample(ctx context.Context, next *Snapshot) (Block, *failure) {
+	block, failed := s.readBlock(ctx, next)
 	if failed != nil {
 		return Block{}, failed
 	}
 	height := block.Height
 	previous := next.Block
-	if height == 0 || (previous != nil && height < previous.Height) {
+	if height == 0 {
+		return block, &failure{status: "invalid_block"}
+	}
+	if previous != nil && height < previous.Height {
 		return block, &failure{status: "head_regressed"}
 	}
 	if previous != nil {
@@ -413,14 +303,11 @@ func (s *Sampler) sample(ctx context.Context, next *Snapshot, first *Block) (Blo
 		case height == previous.Height+1 && block.parentHash != previous.Hash:
 			return block, &failure{status: "head_inconsistent"}
 		}
-		if block.hasParent(previous) {
-			s.lastParent = previous
-		}
 	}
 	switch {
-	case first == nil:
+	case previous == nil:
 		next.Progress = "observed"
-	case height == first.Height:
+	case height == previous.Height:
 		next.Progress = "unchanged"
 	default:
 		next.Progress = "advanced"
@@ -429,14 +316,16 @@ func (s *Sampler) sample(ctx context.Context, next *Snapshot, first *Block) (Blo
 	return block, nil
 }
 
-func (s *Sampler) readBlock(ctx context.Context, next *Snapshot, method string, params []any) (Block, *failure) {
+func (s *Sampler) readBlock(ctx context.Context, next *Snapshot) (Block, *failure) {
 	var raw struct {
 		Number     string `json:"number"`
 		Hash       string `json:"hash"`
 		ParentHash string `json:"parentHash"`
 		Timestamp  string `json:"timestamp"`
 	}
-	if failed := s.call(ctx, next, method, params, &raw); failed != nil {
+
+	next.RPC = &RPCReading{}
+	if failed := s.call(ctx, next.RPC, chainAndBlockTimeout, "eth_getBlockByNumber", []any{"latest", false}, &raw); failed != nil {
 		return Block{}, failed
 	}
 	height, numberErr := quantity(raw.Number)
@@ -460,7 +349,7 @@ func measureBlockTime(next *Snapshot, first, last Block, sampledAt time.Time) {
 	intervals := last.Height - first.Height
 	average := elapsed.Seconds() / float64(intervals)
 	next.AverageBlockSeconds = &average
-	next.averageSampledAt = sampledAt
+	next.AverageSampledAt = &sampledAt
 	next.BlockTimeIntervals = intervals
 	next.BlockTimeIssue = ""
 }
