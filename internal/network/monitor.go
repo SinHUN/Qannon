@@ -115,12 +115,15 @@ func (s *Sampler) sampleNode(parent context.Context, startup bool) {
 	}
 	// A block request may have been queued while the node was responding.
 	next := *s.latest.Load()
+	next.RepeatedNodeTimeout = failed != nil && failed.status == "timeout" &&
+		next.NodeRPC != nil && next.NodeRPC.Issue == "timeout"
 	next.NodeRPC = reading
 	next.NodeCheckedAt = &now
 	next.NodeLabel = ""
 	if failed != nil {
 		reading.Issue = failed.status
 	} else {
+		next.lastNodeSuccess = now
 		s.resetBackoffLocked(completed)
 		if match := responderPattern.FindStringSubmatch(version); match != nil {
 			next.NodeLabel = match[1]

@@ -25,6 +25,7 @@ func TestMonitoringReadsOnlyNodesAndPreservesBlock(t *testing.T) {
 	s.sampleNode(context.Background(), false)
 	timeout := s.Snapshot()
 	if timeout.NodeRPC.Issue != "timeout" || timeout.NodeRPC.Timing.Phase != "first_byte" ||
+		timeout.RepeatedNodeTimeout || timeout.NodeSuccessAgeSeconds == nil || *timeout.NodeSuccessAgeSeconds != 45 ||
 		timeout.NodeLabel != "" || timeout.Block != first.Block || timeout.RPC != first.RPC ||
 		s.Request() != time.Minute || count.Load() != 4 {
 		t.Fatalf("node timeout affected the block or cooldown: %+v", timeout)
@@ -33,6 +34,26 @@ func TestMonitoringReadsOnlyNodesAndPreservesBlock(t *testing.T) {
 	s.sampleNode(context.Background(), false)
 	if got := s.Snapshot(); got.NodeLabel != "node-5-0" || len(got.KnownNodes) != 2 || count.Load() != 5 {
 		t.Fatalf("unexpected recovery: %+v", got)
+	}
+}
+
+func TestNodeTimeoutWarningRequiresConsecutiveTimeouts(t *testing.T) {
+	timeout := reply{method: "web3_clientVersion", wait: true}
+	s, _ := scripted(t, timeout, timeout, responder("node-2-0"), timeout)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	s.SetMonitoring(true)
+	for i, repeated := range []bool{false, true, false, false} {
+		s.sampleNode(context.Background(), false)
+		got := s.Snapshot()
+		if got.RepeatedNodeTimeout != repeated || (i < 2 && got.NodeSuccessAgeSeconds != nil) ||
+			(i != 2 && got.NodeRPC.Issue != "timeout") || (i == 2 && got.NodeRPC.Issue != "") {
+			t.Fatalf("check %d: %+v", i, got)
+		}
+		now = now.Add(2 * time.Minute)
+	}
+	if age := s.Snapshot().NodeSuccessAgeSeconds; age == nil || *age != 240 {
+		t.Fatalf("expected age since recovery, got %v", age)
 	}
 }
 

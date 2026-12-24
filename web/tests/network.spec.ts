@@ -286,7 +286,15 @@ test("shows the responding node and its timing independently of block checks", a
   await expect(section.getByText("node-2-0", { exact: true })).toBeVisible();
   await expect(section.getByText("42 ms", { exact: true })).toBeVisible();
   await expect(section.getByText("Latest observed block")).toHaveCount(0);
-  reading = { nodeRpc: { issue: "timeout", timing: { phase: "first_byte", elapsedMs: 12000 } } };
+  const nodeRpc = { issue: "timeout", timing: { phase: "first_byte", elapsedMs: 12000 } };
+  reading = { nodeRpc };
+  await page.reload();
+  await expect(section.getByText("No successful check yet")).toBeVisible();
+  reading = { nodeRpc, nodeSuccessAgeSeconds: 57 };
+  await page.reload();
+  await expect(section.getByText("Last success · 57s ago")).toBeVisible();
+  await expect(section.locator(".rpc-issue")).toHaveCount(0);
+  reading = { nodeRpc, nodeSuccessAgeSeconds: 129, repeatedNodeTimeout: true };
   await page.reload();
   await expect(section.getByText("Timed out · waiting for response")).toBeVisible();
   await expect(section.getByText("node-2-0", { exact: true })).toHaveCount(0);

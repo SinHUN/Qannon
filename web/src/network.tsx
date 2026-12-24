@@ -34,6 +34,8 @@ export type NetworkSnapshot = {
   chainRpc?: RPCReading;
   nodeRpc?: RPCReading;
   nodeCheckedAt?: string;
+  nodeSuccessAgeSeconds?: number;
+  repeatedNodeTimeout?: boolean;
   nodeLabel?: string;
   knownNodes?: { label: string; firstSeen: string; lastSeen: string }[];
   nodeHistoryError?: boolean;
@@ -161,7 +163,8 @@ export function NetworkOverview({ data, failed, actionError, monitoringDisabled,
 }
 
 function NodeReading({ data, rpc }: { data: NetworkSnapshot; rpc: RPCReading }) {
-  const issue = rpc.issue === "timeout" ? timeoutMessage(rpc) :
+  const firstTimeout = rpc.issue === "timeout" && !data.repeatedNodeTimeout;
+  const issue = rpc.issue === "timeout" ? (firstTimeout ? undefined : timeoutMessage(rpc)) :
     rpc.httpStatus && rpc.httpStatus !== 200 ? `HTTP ${rpc.httpStatus}` :
     rpc.issue ? dataIssues[rpc.issue] : undefined;
   return (
@@ -169,8 +172,11 @@ function NodeReading({ data, rpc }: { data: NetworkSnapshot; rpc: RPCReading }) 
       {data.nodeLabel && <div><dt>Responding node</dt><dd>{data.nodeLabel}</dd></div>}
       <div>
         <dt>Node RPC response time</dt>
-        <dd className={issue ? "rpc-issue" : undefined}>
-          {issue ?? (rpc.responseTimeMs === undefined ? "—" : `${rpc.responseTimeMs} ms`)}
+        <dd className={issue ? "rpc-issue" : firstTimeout ? "network-sample-age" : undefined}>
+          {firstTimeout ? (
+            data.nodeSuccessAgeSeconds === undefined ? "No successful check yet" :
+              `Last success · ${formatUptime(data.nodeSuccessAgeSeconds)} ago`
+          ) : issue ?? (rpc.responseTimeMs === undefined ? "—" : `${rpc.responseTimeMs} ms`)}
         </dd>
       </div>
       {data.nodeCheckedAt && (

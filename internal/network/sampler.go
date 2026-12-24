@@ -30,6 +30,8 @@ type Snapshot struct {
 	RPC                    *RPCReading         `json:"rpc,omitempty"`
 	NodeRPC                *RPCReading         `json:"nodeRpc,omitempty"`
 	NodeCheckedAt          *time.Time          `json:"nodeCheckedAt,omitempty"`
+	NodeSuccessAgeSeconds  *int64              `json:"nodeSuccessAgeSeconds,omitempty"`
+	RepeatedNodeTimeout    bool                `json:"repeatedNodeTimeout,omitempty"`
 	NodeLabel              string              `json:"nodeLabel,omitempty"`
 	ChainRPC               *RPCReading         `json:"chainRpc,omitempty"`
 	KnownNodes             []ObservedNode      `json:"knownNodes,omitempty"`
@@ -54,6 +56,7 @@ type Snapshot struct {
 	LastSuccessfulAt       *time.Time          `json:"lastSuccessfulAt,omitempty"`
 	LastAttemptAt          *time.Time          `json:"lastAttemptAt,omitempty"`
 	observationStart       time.Time
+	lastNodeSuccess        time.Time
 	lowerHead              *Block
 	unchangedReads         int
 }
@@ -209,6 +212,10 @@ func (s *Sampler) Snapshot() Snapshot {
 	if result.Observing {
 		elapsed := max(0, min(observationWindow, now.Sub(result.observationStart)))
 		result.ObservationElapsed = int(elapsed / time.Second)
+	}
+	if !result.lastNodeSuccess.IsZero() {
+		seconds := int64(max(0, now.Sub(result.lastNodeSuccess)) / time.Second)
+		result.NodeSuccessAgeSeconds = &seconds
 	}
 	if result.LastSuccessfulAt != nil {
 		seconds := int64(max(0, now.Sub(*result.LastSuccessfulAt)) / time.Second)
