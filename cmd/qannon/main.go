@@ -82,7 +82,7 @@ func run(args []string) error {
 	}
 	networkSampler := network.NewSampler(os.Getenv("QANNON_NETWORK_ENABLED") != "false", stateDirectory)
 	networkRoutes := httpapi.NetworkRoutes{
-		Snapshot: networkSampler.Snapshot, Refresh: networkSampler.Request, SetMonitoring: networkSampler.SetMonitoring,
+		Snapshot: networkSampler.Snapshot, Refresh: networkSampler.RequestWithReason, SetMonitoring: networkSampler.SetMonitoring,
 	}
 	server, err := httpapi.New(*address, os.Getenv("QANNON_ALLOWED_HOST"), version, web.FS(), sampler.Snapshot, networkRoutes, lifecycle)
 	if err != nil {

@@ -10,13 +10,13 @@ import (
 func TestMonitoringReadsOnlyHeadAndKeepsLastValidSample(t *testing.T) {
 	base := time.Now().Add(-40 * time.Second)
 	rateLimited := reply{method: "eth_getBlockByNumber", status: http.StatusTooManyRequests, header: "120"}
-	s, count := scripted(t, identity(), header(100, 100, 99, base), responder("node-1-0"),
+	s, count := scripted(t, identity(), header(100, 100, 99, base),
 		header(102, 102, 101, base.Add(12*time.Second)), responder("node-2-0"),
 		header(104, 104, 103, base.Add(24*time.Second)), reply{method: "eth_getBlockByNumber", wait: true}, rateLimited)
 	s.monitorInterval = 180 * time.Millisecond
 	runSampler(t, s)
 	first := finished(t, s, nil)
-	if first.Monitoring || count.Load() != 5 {
+	if first.Monitoring || count.Load() != 4 {
 		t.Fatal("continuous monitoring must start off")
 	}
 	s.SetMonitoring(true)
@@ -24,7 +24,7 @@ func TestMonitoringReadsOnlyHeadAndKeepsLastValidSample(t *testing.T) {
 	monitored := finished(t, s, first.LastAttemptAt)
 	if !monitored.Monitoring || monitored.Block.Height != 104 || monitored.Progress != "advanced" ||
 		monitored.AverageBlockSeconds == nil || *monitored.AverageBlockSeconds != 6 ||
-		monitored.BlockTimeIntervals != 2 || len(monitored.KnownNodes) != 2 ||
+		monitored.BlockTimeIntervals != 2 || len(monitored.KnownNodes) != 1 ||
 		!monitored.KnownNodes[0].LastSeen.Equal(first.KnownNodes[0].LastSeen) {
 		t.Fatalf("unexpected continuous sample: %+v", monitored)
 	}
@@ -45,7 +45,7 @@ func TestMonitoringReadsOnlyHeadAndKeepsLastValidSample(t *testing.T) {
 	s.SetMonitoring(true)
 	s.SetMonitoring(false)
 	time.Sleep(2 * s.monitorInterval)
-	if count.Load() != 8 {
+	if count.Load() != 7 {
 		t.Fatalf("unexpected calls after stop or during cooldown: %d", count.Load())
 	}
 }
@@ -54,7 +54,7 @@ func TestMonitoringConfirmsProgressOnALowerHead(t *testing.T) {
 	stamp := time.Now().Truncate(time.Second)
 	lower := header(105, 105, 104, stamp.Add(-24*time.Second))
 	s, count := scripted(t, identity(), header(108, 108, 107, stamp.Add(-48*time.Second)),
-		responder("node-1-0"), header(110, 110, 109, stamp.Add(-36*time.Second)), responder("node-2-0"),
+		header(110, 110, 109, stamp.Add(-36*time.Second)), responder("node-2-0"),
 		header(104, 104, 103, stamp.Add(-42*time.Second)), lower, lower,
 		header(106, 306, 305, stamp.Add(-18*time.Second)), header(107, 307, 306, stamp.Add(-12*time.Second)))
 	s.monitorInterval = 120 * time.Millisecond
@@ -75,7 +75,7 @@ func TestMonitoringConfirmsProgressOnALowerHead(t *testing.T) {
 	recovered := finished(t, s, attempt)
 	if recovered.DataStatus != "valid" || recovered.Progress != "recovered" || recovered.Block.Height != 107 ||
 		recovered.AverageBlockSeconds == nil || *recovered.AverageBlockSeconds != 6 ||
-		recovered.BlockTimeIntervals != 1 || count.Load() != 10 {
+		recovered.BlockTimeIntervals != 1 || count.Load() != 9 {
 		t.Fatalf("monitoring did not recover through regular head reads: %+v, requests=%d", recovered, count.Load())
 	}
 	s.SetMonitoring(false)
@@ -128,8 +128,8 @@ func TestSharedRPCRollingBudget(t *testing.T) {
 	if failed := s.admitRPC(ctx); failed == nil || failed.status != "budget_wait" {
 		t.Fatalf("a sixth request was accepted: %+v", failed)
 	}
-	if got := s.Request(); got != 57*time.Second {
-		t.Fatalf("manual round did not reserve the minimum number of requests: %s", got)
+	if got := s.RequestWithReason(); got.Duration != 57*time.Second || got.Upstream {
+		t.Fatalf("manual round did not reserve the minimum number of requests: %+v", got)
 	}
 	s.SetMonitoring(true)
 	if wait, ok := s.monitorDelay(); !ok || wait != 56*time.Second {
@@ -145,6 +145,9 @@ func TestSharedRPCRollingBudget(t *testing.T) {
 		t.Fatalf("rolling window did not reopen: %+v", failed)
 	}
 	s.pauseRPC(2 * time.Minute)
+	if wait := s.RequestWithReason(); !wait.Upstream || wait.Duration != 2*time.Minute {
+		t.Fatalf("manual refresh did not report the upstream cooldown: %+v", wait)
+	}
 	if wait, _ := s.monitorDelay(); wait != 2*time.Minute {
 		t.Fatalf("upstream Retry-After lost to local budget: %s", wait)
 	}
@@ -155,6 +158,81 @@ func TestSharedRPCRollingBudget(t *testing.T) {
 	s.SetMonitoring(false)
 	if s.Snapshot().MonitoringSchedule != nil {
 		t.Fatal("snapshot still exposes a schedule after stopping")
+	}
+}
+
+func TestRefreshSharesInFlightMonitorHead(t *testing.T) {
+	stamp := time.Now().Add(-10 * time.Second)
+	first := header(100, 100, 99, stamp)
+	first.delay = 50 * time.Millisecond
+	s, count := scripted(t, first, header(101, 101, 100, stamp.Add(6*time.Second)), responder("node-1-0"))
+	s.rpcWindow = time.Minute
+	s.duration = time.Second
+	s.client.Timeout = time.Second
+	s.latest.Store(&Snapshot{Enabled: true, ChainID: expectedChainID})
+	for range 3 {
+		if failed := s.admitRPC(context.Background()); failed != nil {
+			t.Fatal(failed)
+		}
+	}
+	s.SetMonitoring(true)
+	done := make(chan struct{})
+	go func() {
+		s.monitorOnce(context.Background())
+		close(done)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for count.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if count.Load() != 1 || s.Request() != 0 {
+		t.Fatal("refresh should need only one additional request while the first head is in flight")
+	}
+	s.SetMonitoring(false)
+	<-done
+	<-s.requests
+	s.observe(context.Background())
+	got := s.Snapshot()
+	if got.Observing || got.Monitoring || got.Block == nil || got.Block.Height != 101 ||
+		got.AverageBlockSeconds == nil || *got.AverageBlockSeconds != 6 || count.Load() != 2 {
+		t.Fatalf("the observation did not reuse the monitoring head: %+v, calls=%d", got, count.Load())
+	}
+}
+
+func TestRepeatedUpstreamCooldowns(t *testing.T) {
+	s := newSampler(true, "", nil)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	for _, delay := range []time.Duration{time.Minute, 90 * time.Second, 180 * time.Second, 180 * time.Second} {
+		s.pauseRPC(0)
+		if wait := s.RequestWithReason(); !wait.Upstream || wait.Duration != delay {
+			t.Fatalf("expected a shared cooldown of %s, got %+v", delay, wait)
+		}
+		now = now.Add(delay)
+	}
+	s.resetBackoffLocked(now)
+	s.pauseRPC(0)
+	if wait := s.Request(); wait != time.Minute {
+		t.Fatalf("successful sampling should reset escalation: %+v", wait)
+	}
+}
+
+func TestCachedParentNeedsNoRemainingRPCBudget(t *testing.T) {
+	stamp := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	head := header(100, 100, 99, stamp)
+	s, count := scripted(t, head, head)
+	s.rpcWindow = time.Minute
+	s.latest.Store(&Snapshot{Enabled: true, ChainID: expectedChainID})
+	s.lastParent = &Block{Height: 99, Hash: head.result.(map[string]string)["parentHash"], Timestamp: stamp.Add(-6 * time.Second)}
+	for range publicRPCPerMinute - 2 {
+		if failed := s.admitRPC(context.Background()); failed != nil {
+			t.Fatal(failed)
+		}
+	}
+	runSampler(t, s)
+	got := finished(t, s, nil)
+	if got.AverageBlockSeconds == nil || *got.AverageBlockSeconds != 6 || count.Load() != 2 || s.rpcWait(1) == 0 {
+		t.Fatalf("expected a local interval with no remaining RPC budget: %+v, calls=%d", got, count.Load())
 	}
 }
 

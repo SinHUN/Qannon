@@ -60,7 +60,10 @@ function App() {
       });
       if (response.status === 429) {
         const seconds = Number(response.headers.get("Retry-After"));
-        setNetworkError(seconds > 0 ? `RPC request limit · Try again in ${formatUptime(seconds)}` : "RPC request limit");
+        const body = await response.json().catch(() => null);
+        const reason = body?.reason === "rpc_cooldown" ? "RPC provider cooldown" :
+          body?.reason === "local_budget" ? "Qannon request budget exhausted" : "Refresh temporarily unavailable";
+        setNetworkError(seconds > 0 ? `${reason} · Try again in ${formatUptime(seconds)}` : reason);
       } else if (response.status === 409 && path === "monitoring/start") {
         setNetworkError("The TestNet observation blocked monitoring from starting");
       } else if (response.status !== 202) {

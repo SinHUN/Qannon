@@ -31,12 +31,12 @@ func testServer(t *testing.T, lifecycle *Lifecycle, startedAt time.Time) *http.S
 				Monitoring: monitoring, Observing: refreshes > 0,
 			}
 		},
-		Refresh: func() time.Duration {
+		Refresh: func() network.RefreshWait {
 			refreshes++
 			if refreshes == 1 {
-				return 0
+				return network.RefreshWait{}
 			}
-			return 1500 * time.Millisecond
+			return network.RefreshWait{Duration: 1500 * time.Millisecond, Upstream: refreshes > 2}
 		},
 		SetMonitoring: func(enabled bool) bool {
 			if enabled && refreshes > 0 {
@@ -113,11 +113,13 @@ func TestNetworkRefreshRequiresSameOriginAndReportsCooldown(t *testing.T) {
 		origin string
 		status int
 		retry  string
+		reason string
 	}{
-		{"", http.StatusForbidden, ""},
-		{"http://other.test", http.StatusForbidden, ""},
-		{"http://localhost", http.StatusAccepted, ""},
-		{"http://localhost", http.StatusTooManyRequests, "2"},
+		{"", http.StatusForbidden, "", ""},
+		{"http://other.test", http.StatusForbidden, "", ""},
+		{"http://localhost", http.StatusAccepted, "", ""},
+		{"http://localhost", http.StatusTooManyRequests, "2", "local_budget"},
+		{"http://localhost", http.StatusTooManyRequests, "2", "rpc_cooldown"},
 	}
 	for _, tt := range tests {
 		request := httptest.NewRequest("POST", "http://localhost/api/v1/network/refresh", nil)
@@ -126,6 +128,12 @@ func TestNetworkRefreshRequiresSameOriginAndReportsCooldown(t *testing.T) {
 		server.Handler.ServeHTTP(response, request)
 		if response.Code != tt.status || response.Header().Get("Retry-After") != tt.retry {
 			t.Errorf("origin %q: unexpected status %d and Retry-After %q", tt.origin, response.Code, response.Header().Get("Retry-After"))
+		}
+		if tt.reason != "" {
+			var body map[string]string
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body["reason"] != tt.reason {
+				t.Errorf("unexpected refresh reason: %s", response.Body.String())
+			}
 		}
 	}
 }

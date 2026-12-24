@@ -57,6 +57,7 @@ type MonitoringSchedule struct {
 }
 
 type RPCReading struct {
+	Issue          string `json:"issue,omitempty"`
 	HTTPStatus     int    `json:"httpStatus,omitempty"`
 	ResponseTimeMS *int64 `json:"responseTimeMs,omitempty"`
 }
@@ -69,6 +70,10 @@ type Block struct {
 	parentHash string
 }
 
+func (b Block) hasParent(parent *Block) bool {
+	return parent != nil && b.Height > 0 && parent.Height == b.Height-1 && parent.Hash == b.parentHash
+}
+
 type Sampler struct {
 	latest      atomic.Pointer[Snapshot]
 	client      *http.Client
@@ -76,21 +81,25 @@ type Sampler struct {
 	now         func() time.Time
 	duration    time.Duration
 	secondDelay time.Duration
+	rpcSpacing  time.Duration
 	requestID   uint64
 	history     nodeHistory
+	lastParent  *Block
 
-	mu              sync.Mutex
-	requests        chan struct{}
-	retryUntil      time.Time
-	recentRPC       []time.Time
-	rpcWindow       time.Duration
-	monitoring      bool
-	monitorWake     chan struct{}
-	monitorCancel   context.CancelFunc
-	monitorInterval time.Duration
-	nextMonitorAt   time.Time
-	monitorWaitFrom time.Time
-	monitorFailures int
+	mu               sync.Mutex
+	requests         chan struct{}
+	retryUntil       time.Time
+	throttleFailures int
+	recentRPC        []time.Time
+	rpcWindow        time.Duration
+	monitoring       bool
+	monitorWake      chan struct{}
+	monitorCancel    context.CancelFunc
+	monitorRequests  int
+	monitorInterval  time.Duration
+	nextMonitorAt    time.Time
+	monitorWaitFrom  time.Time
+	monitorFailures  int
 }
 
 func NewSampler(enabled bool, stateDirectory string) *Sampler {
@@ -119,7 +128,8 @@ func newSampler(enabled bool, endpoint string, client *http.Client) *Sampler {
 	s := &Sampler{
 		endpoint: endpoint, client: client, now: time.Now,
 		duration: observationWindow, secondDelay: secondSampleDelay, requests: make(chan struct{}, 1),
-		rpcWindow: time.Minute, monitorInterval: 45 * time.Second, monitorWake: make(chan struct{}, 1),
+		rpcSpacing: time.Second,
+		rpcWindow:  time.Minute, monitorInterval: 45 * time.Second, monitorWake: make(chan struct{}, 1),
 	}
 	s.latest.Store(&Snapshot{
 		Enabled: enabled, Name: "QAN TestNet", DataStatus: "pending", Progress: "unobserved",
@@ -156,24 +166,29 @@ func (s *Sampler) Run(ctx context.Context) {
 	}
 }
 
-// Request starts a round or joins the active round. A positive duration is a shared budget wait.
+// Request returns the delay before a new observation can start.
 func (s *Sampler) Request() time.Duration {
+	return s.RequestWithReason().Duration
+}
+
+// RequestWithReason starts a round or joins the active round, including an in-flight monitoring read.
+func (s *Sampler) RequestWithReason() RefreshWait {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := *s.latest.Load()
 	if !next.Enabled || next.Observing {
-		return 0
+		return RefreshWait{}
 	}
 	now := s.now()
 	needed := 2
 	if next.ChainID == 0 {
 		needed++
 	}
-	if delay := s.rpcWaitLocked(now, needed); delay > 0 {
-		return delay
-	}
 	if s.monitorCancel != nil {
-		s.monitorCancel()
+		needed -= s.monitorRequests
+	}
+	if delay := s.rpcWaitLocked(now, needed); delay > 0 {
+		return RefreshWait{Duration: delay, Upstream: now.Before(s.retryUntil)}
 	}
 	next.Observing = true
 	next.observationStart = now
@@ -186,7 +201,7 @@ func (s *Sampler) Request() time.Duration {
 	next.lowerHead = nil
 	s.latest.Store(&next)
 	s.requests <- struct{}{}
-	return 0
+	return RefreshWait{}
 }
 
 func (s *Sampler) Snapshot() Snapshot {
@@ -225,7 +240,6 @@ func (s *Sampler) observe(parent context.Context) {
 	next := *s.latest.Load()
 	ctx, cancel := context.WithDeadline(parent, next.observationStart.Add(s.duration))
 	defer cancel()
-	next.RPC = &RPCReading{}
 	var first *Block
 
 	record := func(failed *failure) {
@@ -255,9 +269,6 @@ func (s *Sampler) observe(parent context.Context) {
 		return completedAt
 	}
 	sampleResponder := func() {
-		if ctx.Err() != nil || s.rpcWait(1) > 0 {
-			return
-		}
 		var version string
 		if failed := s.call(ctx, &next, "web3_clientVersion", []any{}, &version); failed == nil {
 			if match := responderPattern.FindStringSubmatch(version); match != nil {
@@ -273,49 +284,81 @@ func (s *Sampler) observe(parent context.Context) {
 		s.publish(next)
 	}
 
-	if failed := s.verifyChain(ctx, &next); failed != nil {
-		record(failed)
-	} else {
-		firstCompletedAt := sample()
-		// Prefer a usable block interval over an early node label when the rolling budget is tight.
-		if s.rpcWait(3) == 0 {
-			sampleResponder()
+	firstCompletedAt := s.now()
+	if next.RPC != nil {
+		// Monitoring already completed the first attempt for this observation.
+		if next.DataStatus == "valid" {
+			first = next.Block
+			firstCompletedAt = *next.LastSuccessfulAt
 		}
-		if s.rpcWait(1) == 0 {
-			timer := time.NewTimer(max(0, firstCompletedAt.Add(s.secondDelay).Sub(s.now())))
-			select {
-			case <-ctx.Done():
-			case <-timer.C:
-				if ctx.Err() == nil {
-					sample()
-					if first != nil && next.AverageBlockSeconds == nil && s.rpcWait(1) == 0 && ctx.Err() == nil {
-						// Spend the final request on the exact parent when the two head reads could not produce an interval.
-						head := *next.Block
-						parentBlock, failed := s.readBlock(ctx, &next, "eth_getBlockByHash", []any{head.parentHash, false})
-						switch {
-						case failed != nil:
-							next.BlockTimeIssue = failed.status
-						case parentBlock.Height != head.Height-1 || parentBlock.Hash != head.parentHash:
-							next.BlockTimeIssue = "head_inconsistent"
-						default:
-							measureBlockTime(&next, parentBlock, head, s.now())
-						}
-						s.publish(next)
-					} else {
-						sampleResponder()
-					}
-				}
+	} else {
+		next.RPC = &RPCReading{}
+		if failed := s.verifyChain(ctx, &next); failed != nil {
+			record(failed)
+		} else {
+			firstCompletedAt = sample()
+		}
+	}
+	if next.ChainID != 0 && next.RPC.Issue != "rpc_error" && s.waitForRPC(ctx, firstCompletedAt.Add(s.secondDelay)) {
+		secondCompletedAt := sample()
+		if first != nil && next.RPC.Issue != "rpc_error" {
+			if next.AverageBlockSeconds == nil {
+				s.sampleParent(ctx, &next)
+			} else if s.waitForRPC(ctx, secondCompletedAt.Add(s.rpcSpacing)) {
+				sampleResponder()
 			}
-			timer.Stop()
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next.Observing = false
 	s.monitorWaitFrom = s.now()
+	if next.DataStatus == "valid" {
+		s.resetBackoffLocked(s.monitorWaitFrom)
+	}
+	if due := s.monitorWaitFrom.Add(s.monitorInterval); s.monitoring && due.After(s.nextMonitorAt) {
+		s.nextMonitorAt = due
+	}
 	now := s.monitorWaitFrom.UTC()
 	next.LastAttemptAt = &now
 	s.publish(next)
+}
+
+func (s *Sampler) waitForRPC(ctx context.Context, at time.Time) bool {
+	if ctx.Err() != nil || s.rpcWait(1) > 0 {
+		return false
+	}
+	timer := time.NewTimer(max(0, at.Sub(s.now())))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
+}
+
+func (s *Sampler) sampleParent(ctx context.Context, next *Snapshot) {
+	head := *next.Block
+	if head.hasParent(s.lastParent) {
+		measureBlockTime(next, *s.lastParent, head, s.now())
+		s.publish(*next)
+		return
+	}
+	if !s.waitForRPC(ctx, s.now().Add(s.rpcSpacing)) {
+		return
+	}
+	parent, failed := s.readBlock(ctx, next, "eth_getBlockByHash", []any{head.parentHash, false})
+	switch {
+	case failed != nil:
+		next.BlockTimeIssue = failed.status
+	case !head.hasParent(&parent):
+		next.BlockTimeIssue = "head_inconsistent"
+	default:
+		s.lastParent = &parent
+		measureBlockTime(next, parent, head, s.now())
+	}
+	s.publish(*next)
 }
 
 func (s *Sampler) verifyChain(ctx context.Context, next *Snapshot) *failure {
@@ -334,6 +377,12 @@ func (s *Sampler) verifyChain(ctx context.Context, next *Snapshot) *failure {
 		return &failure{status: "wrong_chain"}
 	}
 	next.ChainID = actual
+	if !s.waitForRPC(ctx, s.now().Add(s.rpcSpacing)) {
+		if ctx.Err() != nil {
+			return transportFailure(ctx.Err())
+		}
+		return &failure{status: "budget_wait"}
+	}
 	return nil
 }
 
@@ -363,6 +412,9 @@ func (s *Sampler) sample(ctx context.Context, next *Snapshot, first *Block) (Blo
 			return block, &failure{status: "invalid_block"}
 		case height == previous.Height+1 && block.parentHash != previous.Hash:
 			return block, &failure{status: "head_inconsistent"}
+		}
+		if block.hasParent(previous) {
+			s.lastParent = previous
 		}
 	}
 	switch {

@@ -18,7 +18,7 @@ import (
 
 type NetworkRoutes struct {
 	Snapshot      func() network.Snapshot
-	Refresh       func() time.Duration
+	Refresh       func() network.RefreshWait
 	SetMonitoring func(bool) bool
 }
 
@@ -73,10 +73,16 @@ func New(address, allowedHost, version string, web fs.FS, readSnapshot func() sy
 		}
 	}
 	mux.HandleFunc("POST /api/v1/network/refresh", networkAction(func(w http.ResponseWriter, _ *http.Request) {
-		if wait := networkRoutes.Refresh(); wait > 0 {
-			seconds := int64(1 + (wait-1)/time.Second)
+		if wait := networkRoutes.Refresh(); wait.Duration > 0 {
+			seconds := int64(1 + (wait.Duration-1)/time.Second)
 			w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
-			http.Error(w, "Waiting for RPC request budget", http.StatusTooManyRequests)
+			reason := "local_budget"
+			if wait.Upstream {
+				reason = "rpc_cooldown"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]string{"reason": reason})
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)

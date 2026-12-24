@@ -6,6 +6,8 @@ const dataIssues = {
   unavailable: "RPC request failed",
   timeout: "RPC timeout",
   rate_limited: "RPC rate limit",
+  limit_exceeded: "RPC limit exceeded",
+  rpc_error: "RPC request rejected",
   budget_wait: "Waiting for RPC request budget",
   invalid_response: "Invalid RPC response",
   wrong_chain: "Unexpected Chain ID",
@@ -22,7 +24,7 @@ export type NetworkSnapshot = {
   enabled: boolean;
   name: string;
   chainId?: number;
-  rpc?: { httpStatus?: number; responseTimeMs?: number };
+  rpc?: { httpStatus?: number; responseTimeMs?: number; issue?: keyof typeof dataIssues };
   knownNodes?: { label: string; firstSeen: string; lastSeen: string }[];
   nodeHistoryError?: boolean;
   dataStatus: keyof typeof dataIssues | "valid";
@@ -56,9 +58,13 @@ export function NetworkOverview({ data, failed, actionError, monitoringDisabled,
   onToggleMonitoring: () => void;
 }) {
   const { rpc, dataStatus } = data;
-  const transportIssue = dataStatus === "unavailable" || dataStatus === "timeout" || dataStatus === "rate_limited";
-  const rpcIssue = rpc?.httpStatus === 429 ? "Rate limited (HTTP 429)" :
+  const transportIssue = dataStatus === "unavailable" || dataStatus === "timeout" || dataStatus === "rate_limited" ||
+    dataStatus === "limit_exceeded" || dataStatus === "rpc_error";
+  const rpcIssue = rpc?.httpStatus === 429 ? "RPC provider rate limit (HTTP 429)" :
     rpc?.httpStatus && rpc.httpStatus !== 200 ? `HTTP ${rpc.httpStatus}` :
+    rpc?.issue === "timeout" ? "Timed out" :
+    rpc?.issue === "unavailable" && !rpc.httpStatus ? "Unreachable" :
+    rpc?.issue ? dataIssues[rpc.issue] :
     rpc?.responseTimeMs === undefined && transportIssue ? (dataStatus === "timeout" ? "Timed out" : "Unreachable") : undefined;
   const notice = actionError ?? (!failed && !data.observing && dataStatus !== "valid" && !(transportIssue && rpcIssue)
     ? dataIssues[dataStatus] : undefined);

@@ -23,8 +23,9 @@ func (s *Sampler) SetMonitoring(enabled bool) bool {
 	if enabled {
 		s.monitorWaitFrom = s.now()
 	}
-	if !enabled && s.monitorCancel != nil {
+	if !enabled && s.monitorCancel != nil && !next.Observing {
 		s.monitorCancel()
+		s.monitorCancel = nil
 	}
 	select {
 	case s.monitorWake <- struct{}{}:
@@ -61,6 +62,7 @@ func (s *Sampler) monitorOnce(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	s.monitorCancel = cancel
+	s.monitorRequests = 0
 	s.mu.Unlock()
 
 	previous := next.Block
@@ -83,6 +85,9 @@ func (s *Sampler) monitorOnce(parent context.Context) {
 			block.Height > candidate.Height && block.Timestamp.After(candidate.Timestamp) &&
 			(block.Height-candidate.Height != 1 || block.parentHash == candidate.Hash) {
 			previous, previousAt = candidate, next.LastAttemptAt
+			if block.hasParent(candidate) {
+				s.lastParent = candidate
+			}
 			next.Block = &block
 			next.Progress = "recovered"
 			next.AverageBlockSeconds = nil
@@ -98,8 +103,25 @@ func (s *Sampler) monitorOnce(parent context.Context) {
 	defer s.mu.Unlock()
 	s.monitorCancel = nil
 	s.monitorWaitFrom = completedAt
-	if ctx.Err() != nil || !s.monitoring || s.latest.Load().Observing {
+	if ctx.Err() != nil {
 		s.nextMonitorAt = completedAt.Add(s.monitorInterval)
+		return
+	}
+	shared := *s.latest.Load()
+	if shared.Observing {
+		// The queued observation owns this attempt, even if monitoring was stopped meanwhile.
+		shared.ChainID = next.ChainID
+		shared.RPC = next.RPC
+		if failed != nil {
+			shared.DataStatus = failed.status
+			shared.BlockTimeIssue = failed.status
+		} else {
+			shared.Block = next.Block
+			shared.LastSuccessfulAt = &now
+			shared.DataStatus = "valid"
+			shared.Progress = "observed"
+		}
+		s.publish(shared)
 		return
 	}
 	next.LastAttemptAt = &now
@@ -112,6 +134,7 @@ func (s *Sampler) monitorOnce(parent context.Context) {
 			s.monitorFailures = min(previousFailures+1, 3)
 		}
 	} else {
+		s.resetBackoffLocked(completedAt)
 		next.DataStatus = "valid"
 		next.LastSuccessfulAt = &now
 		if previous != nil && next.Block.Height > previous.Height {

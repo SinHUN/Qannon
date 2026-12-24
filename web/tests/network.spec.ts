@@ -209,7 +209,9 @@ test("shows RPC failures in the latency field and hides an unverified chain ID",
   for (const [result, label] of [
     [{ dataStatus: "unavailable", rpc: {} }, "Unreachable"],
     [{ dataStatus: "timeout", rpc: {} }, "Timed out"],
-    [{ dataStatus: "rate_limited", rpc: { httpStatus: 429, responseTimeMs: 80 } }, "Rate limited (HTTP 429)"],
+    [{ dataStatus: "rate_limited", rpc: { httpStatus: 429, responseTimeMs: 80 } }, "RPC provider rate limit (HTTP 429)"],
+    [{ dataStatus: "rate_limited", rpc: { httpStatus: 200, issue: "rate_limited" } }, "RPC rate limit"],
+    [{ dataStatus: "valid", rpc: { issue: "timeout" } }, "Timed out"],
     [{ dataStatus: "valid", rpc: { httpStatus: 200, responseTimeMs: 0 } }, "0 ms"],
   ] as const) {
     reading = result;
@@ -218,4 +220,24 @@ test("shows RPC failures in the latency field and hides an unverified chain ID",
     await expect(section.getByText(/Chain ID/)).toHaveCount(0);
     await expect(section.getByText("RPC availability", { exact: true })).toHaveCount(0);
   }
+});
+
+test("distinguishes the local budget from the provider cooldown on refresh", async ({ page }) => {
+  const runtime = await (await page.request.get("/api/v1/runtime")).json();
+  await page.route("**/api/v1/overview", (route) => route.fulfill({ json: {
+    runtime,
+    network: { enabled: true, name: "QAN TestNet", dataStatus: "valid", observing: false, monitoring: false },
+  } }));
+  let reason = "local_budget";
+  await page.route("**/api/v1/network/refresh", (route) => route.fulfill({
+    status: 429, headers: { "Retry-After": "30" }, json: { reason },
+  }));
+  await page.goto("/");
+  const refresh = page.getByRole("button", { name: "Refresh" });
+  const notice = page.getByRole("region", { name: "Network Overview" }).getByRole("status");
+  await refresh.click();
+  await expect(notice).toHaveText("Qannon request budget exhausted · Try again in 30s");
+  reason = "rpc_cooldown";
+  await refresh.click();
+  await expect(notice).toHaveText("RPC provider cooldown · Try again in 30s");
 });

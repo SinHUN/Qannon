@@ -30,6 +30,7 @@ func (s *Sampler) call(ctx context.Context, next *Snapshot, method string, param
 	if failed := s.admitRPC(ctx); failed != nil {
 		return failed
 	}
+	*next.RPC = RPCReading{}
 	s.requestID++
 	payload, err := json.Marshal(struct {
 		Version string `json:"jsonrpc"`
@@ -60,11 +61,12 @@ func (s *Sampler) call(ctx context.Context, next *Snapshot, method string, param
 	req.Header.Set("Accept", "application/json")
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return transportFailure(err)
+		failed := transportFailure(err)
+		next.RPC.Issue = failed.status
+		return failed
 	}
 	defer resp.Body.Close()
 	next.RPC.HTTPStatus = resp.StatusCode
-	next.RPC.ResponseTimeMS = nil
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err == nil && len(data) <= maxResponseBytes {
@@ -79,15 +81,14 @@ func (s *Sampler) call(ctx context.Context, next *Snapshot, method string, param
 			status = "rate_limited"
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
-			retry := retryAfter(resp.Header.Get("Retry-After"), s.now())
-			if retry > 0 || resp.StatusCode == http.StatusTooManyRequests {
-				s.pauseRPC(retry)
-			}
+			s.pauseRPC(retryAfter(resp.Header.Get("Retry-After"), s.now()))
 		}
 		return &failure{status: status}
 	}
 	if err != nil {
-		return transportFailure(err)
+		failed := transportFailure(err)
+		next.RPC.Issue = failed.status
+		return failed
 	}
 	if len(data) > maxResponseBytes {
 		return &failure{status: "invalid_response"}
@@ -99,8 +100,34 @@ func (s *Sampler) call(ctx context.Context, next *Snapshot, method string, param
 		Result  json.RawMessage `json:"result"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil || envelope.Version != "2.0" ||
-		envelope.ID != s.requestID || len(envelope.Error) != 0 || len(envelope.Result) == 0 {
+		envelope.ID != s.requestID || (len(envelope.Error) == 0) == (len(envelope.Result) == 0) {
 		return &failure{status: "invalid_response"}
+	}
+	if len(envelope.Error) != 0 {
+		var rpcError struct {
+			Code    *int   `json:"code"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(envelope.Error, &rpcError); err != nil || rpcError.Code == nil || rpcError.Message == "" {
+			return &failure{status: "invalid_response"}
+		}
+		message := strings.ToLower(rpcError.Message)
+		status := "rpc_error"
+		switch {
+		case *rpcError.Code == 429 || strings.Contains(message, "rate limit") ||
+			strings.Contains(message, "too many requests") || strings.Contains(message, "request rate exceeded"):
+			status = "rate_limited"
+		case *rpcError.Code == -32005:
+			// A generic limit can also refer to the size of the result.
+			status = "limit_exceeded"
+		case *rpcError.Code == -32002:
+			status = "unavailable"
+		}
+		if status != "rpc_error" {
+			s.pauseRPC(retryAfter(resp.Header.Get("Retry-After"), s.now()))
+		}
+		next.RPC.Issue = status
+		return &failure{status: status}
 	}
 	if bytes.Equal(envelope.Result, []byte("null")) {
 		if blockRequest {
